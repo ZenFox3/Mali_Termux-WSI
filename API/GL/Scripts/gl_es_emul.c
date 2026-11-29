@@ -144,14 +144,13 @@ static const char* const emu_arb3[] = {
     "GL_ARB_draw_indirect", "GL_ARB_ES3_1_compatibility", "GL_ARB_clear_buffer_object", "GL_ARB_direct_state_access", "GL_ARB_query_buffer_object", "GL_ARB_gl_spirv", "GL_ARB_spirv_extensions",
     "GL_ARB_conditional_render_inverted", "GL_ARB_cull_distance", "GL_ARB_derivative_control",
     "GL_ARB_get_texture_sub_image", "GL_ARB_texture_barrier", "GL_KHR_context_flush_control",
-    "GL_KHR_robustness",
     "GL_ARB_indirect_parameters", "GL_ARB_pipeline_statistics_query", "GL_ARB_polygon_offset_clamp",
     "GL_ARB_shader_atomic_counter_ops", "GL_ARB_shader_group_vote",
     "GL_ARB_texture_filter_anisotropic", "GL_ARB_transform_feedback_overflow_query", "GL_KHR_no_error",
 };
 
 #define EMU_ALL  ((int)(sizeof emu_arb3 / sizeof emu_arb3[0]))
-#define EMU_N3 (gl43() ? EMU_ALL : EMU_ALL - 31)
+#define EMU_N3 (gl43() ? EMU_ALL : EMU_ALL - 30)
 
 static const char emu_arb1[] =
     " GL_ARB_multitexture GL_ARB_vertex_buffer_object GL_ARB_texture_env_combine"

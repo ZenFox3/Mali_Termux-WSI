@@ -730,14 +730,25 @@ GLX_EXPORT int glXMakeContextCurrent(void* dpy, glx_xid draw, glx_xid read, void
     void* s = NULL;
     if (draw) {
         s = glx_surface(ed, draw, c->cfg);
-        if (!s) return 0;
+        if (!s) {
+            if (glx_debug_enabled() || getenv("WGL_DEBUG"))
+                fprintf(stderr, "[glx] eglCreateWindowSurface(win=0x%lx cfg=%p) failed, EGL err 0x%x\n",
+                        (unsigned long)draw, c->cfg, eglGetError());
+            return 0;
+        }
     }
-    if (!eglMakeCurrent(ed, s, s, c->ectx)) return 0;
+    if (!eglMakeCurrent(ed, s, s, c->ectx)) {
+        if (glx_debug_enabled() || getenv("WGL_DEBUG"))
+            fprintf(stderr, "[glx] eglMakeCurrent(surf=%p ctx=%p cfg=%p) failed, EGL err 0x%x\n",
+                    s, c->ectx, c->cfg, eglGetError());
+        return 0;
+    }
     T_glx.ctx = c; T_glx.draw = draw; T_glx.read = read ? read : draw; T_glx.dpy = dpy;
     T_glx.is_pix = glx_is_pixmap(draw);
-      gl_crash_install();
+    gl_crash_install();
     return 1;
 }
+
 
 GLX_EXPORT int glXMakeCurrent(void* dpy, glx_xid draw, void* ctx) {
     return glXMakeContextCurrent(dpy, draw, draw, ctx);
@@ -1220,13 +1231,14 @@ GLX_EXPORT void glx_shim_egl_free(void* c) {
     free(c);
 }
 
+#include "../WGL/wgl_shim.c"
+
 /* Missing symbols added by gl_missing.sh --stub in gl_stubs.h: app launches, call does nothing (with warning).
    If you implement a function, delete its line from gl_stubs.h. */
 #if __has_include("gl_stubs.h")
-static void gl_stub_warn(const char* n) { 
-    if (glx_debug_enabled()) {
-        fprintf(stderr, "[gl_stub] %s is not implemented (ignored)\n", n); 
-    }
+static void gl_stub_warn(const char* n) {
+    if (glx_debug_enabled())
+        fprintf(stderr, "[gl_stub] %s is not implemented (ignored)\n", n);
 }
 #define STUB(n) GLX_EXPORT long n(void) { static int w_; if (!w_) { w_ = 1; gl_stub_warn(#n); } return 0; }
 #include "gl_stubs.h"

@@ -36,6 +36,7 @@ ARM Mali GPU, **without root** and **without Mesa/Zink**.
 - [Building](#building)
 - [Vulkan](#vulkan)
 - [OpenGL](#opengl)
+- [WGL](#wgl)
 - [GLFW](#glfw)
 - [GLU](#glu)
 - [GLUT](#glut)
@@ -56,6 +57,7 @@ ARM Mali GPU, **without root** and **without Mesa/Zink**.
 | GLFW | `API/GL/GLFW` | `libglfw.so.3` | GLFW 3.6 on xcb + EGL |
 | GLU | `API/GL/GLU` | `libGLU.so.1` | GLU 1.3, self-contained |
 | GLUT | `API/GL/GLUT` | `libglut.so.3` | Small GLUT on Xlib + GLX |
+| WGL | `API/GL/WGL` | part of `libGL.so.1` | WGL over the GLX/EGL shim: pixel formats, contexts, swap (for Windows apps, work in progress) |
 | GBM | `API/EGL/GBM` | `libgbm.so.1` | GBM over AHardwareBuffer |
 | DRM | `API/drm` | `libdrm.so.2` | Kernel-less DRM/KMS emulation |
 | VA-API | `API/dri` | `ahb_drv_video.so` | Video decode via AMediaCodec |
@@ -72,6 +74,7 @@ Repository layout:
     API/GL/GLFW/       Custom GLFW 3.6 implementation
     API/GL/GLU/        Custom GLU 1.3 implementation
     API/GL/GLUT/       Custom GLUT implementation
+    API/GL/WGL/        WGL layer, compiled into libGL.so.1
     API/EGL/GBM/       GBM over AHardwareBuffer
     API/CL/  OpenCL shim (trampolines to the Mali driver)
     API/drm/           Kernel-less DRM/KMS emulation
@@ -553,6 +556,98 @@ the reported version up to GL 4.6.
   no-vsync freezes the UI, and check the real presented/dropped rates with
   `SHIM_STATS=1`. If the UI freezes, stop the application from a terminal
   (Ctrl+C or `kill`).
+
+## WGL
+
+Path: `API/GL/WGL`
+
+A WGL layer for Windows OpenGL applications. It is not a separate library:
+`wgl_shim.c` is `#include`d at the end of `glx_shim.c`, so `libGL.so.1`
+exports the `wgl*` functions next to `glX*`. It reuses the GLX shim's EGL
+display, config and context code, so Windows applications get the same desktop
+GL emulation (compat 2.1 / core up to 4.6) as native GLX ones.
+
+### Layout
+
+- `Scripts/wgl_shim.c` – pixel formats, contexts, swap, extension strings
+- `wglinfo.c` (test tool) – `glxinfo`-style work-alike, self-contained
+  (no `windows.h`, no GLEW)
+
+### Exported functions
+
+| Group | Functions |
+|---|---|
+| Pixel format | `ChoosePixelFormat`, `SetPixelFormat`, `GetPixelFormat`, `DescribePixelFormat` |
+| Contexts | `wglCreateContext`, `wglCreateLayerContext`, `wglDeleteContext`, `wglShareLists`, `wglMakeCurrent`, `wglGetCurrentContext`, `wglGetCurrentDC` |
+| Swap | `SwapBuffers`, `wglSwapBuffers`, `wglSwapLayerBuffers` |
+| Extensions | `wglGetProcAddress`, `wglGetExtensionsStringARB/EXT`, `wglCreateContextAttribsARB`, `wglChoosePixelFormatARB`, `wglGetPixelFormatAttribivARB`, `wglMakeContextCurrentARB`, `wglGetCurrentReadDCARB`, `wglSwapIntervalEXT`, `wglGetSwapIntervalEXT` |
+| Stubs | `wglUseFontBitmapsA/W` (return FALSE) |
+
+Advertised extensions: `WGL_ARB_extensions_string`, `WGL_EXT_extensions_string`,
+`WGL_ARB_pixel_format`, `WGL_ARB_make_current_read`, `WGL_ARB_create_context`,
+`WGL_ARB_create_context_profile`, `WGL_EXT_create_context_es_profile`,
+`WGL_EXT_create_context_es2_profile`, `WGL_EXT_swap_control`.
+
+### Build
+
+No extra target: `make gl` builds `build/libGL.so.1` with the WGL functions.
+
+### Environment variables
+
+| Variable | Effect |
+|---|---|
+| `WGL_DEBUG=1` | Log format enumeration, context creation and EGL errors (`GL_DEBUG`, `EGL_DEBUG` also enable it) |
+| `WGL_MSAA=1` | Also expose multisampled formats (see limitations) |
+| `WGL_ALLFMT=1` | Also expose RGB565 formats |
+| `GLX_ES`, `GLX_GL`, `GLX_DEFAULT_ES` | ES version / reported GL version, same as for GLX |
+| `GLX_ARGB_VISUAL`, `GLX_FORCE_DEPTH24` | Same as for GLX |
+
+### How it works
+
+- **Pixel formats:** built at startup from the EGL configs that have
+  `EGL_WINDOW_BIT` and ES2. Duplicates are removed and the list is sorted so
+  that format 1 is RGBA8 + D24S8, then RGBA8 + D24, RGBA8, RGB8 variants.
+  `ChoosePixelFormat` and `wglChoosePixelFormatARB` pick by penalty score
+  (color, alpha, depth, stencil). The format set with `SetPixelFormat` is
+  remembered per DC and its config is used for the context.
+- **Contexts:** created lazily, so `wglShareLists` still works before the first
+  `wglMakeCurrent`. A legacy `wglCreateContext` reports GL 2.1 compatibility
+  (over ES 3.x); `wglCreateContextAttribsARB` honours major/minor/profile/flags,
+  and an ES profile (`0x4`) creates a native ES context. The context struct
+  starts with a `glx_ctx`, so the GLX emulation code (`gl_compat.c`,
+  `gl_es_emul.c`) sees it like any other context.
+- **GL API:** the context is created with `EGL_OPENGL_API`, which the EGL shim
+  maps to OpenGL ES. Which ES version sits underneath is decided by
+  `glx_es_version` (see [ES version selection](#es-version-selection)).
+- **Drawables:** an `HDC` is turned into an X11 window id by the weak function
+  `wgl_dc_to_window(HDC)`. The default returns the `HDC` itself, which is
+  right for native tests such as `wglinfo` (HDC = XID). A host such as Wine
+  must provide a real implementation (HDC → HWND → X11 client window).
+- **Swap:** `SwapBuffers` and `wglSwapBuffers` call `glXSwapBuffers` on the
+  window, so the zero-copy present path of the EGL shim is used.
+
+### Limitations
+
+- `SwapBuffers` is a gdi32 function on Windows. Whatever loads this library
+  must route it here (replacement `opengl32.dll`, hook, or a patched driver).
+- The wiring to Wine / Hangover is not done yet: `wgl_dc_to_window` needs a
+  host implementation, and the Windows calling convention (`WINE_ABI`) has
+  only been compiled, not tested.
+- No MSAA: the EGL shim renders window surfaces into its own non-multisampled
+  FBO and ignores the config's sample count. Multisampled formats are hidden
+  unless `WGL_MSAA=1`, and selecting one does not give real antialiasing.
+- RGB565 formats are hidden by default.
+- `wglShareLists` only works before the destination context is first made
+  current (EGL cannot add sharing later).
+- A context keeps the config of the DC it was first made current on.
+- No pbuffers (`WGL_ARB_pbuffer`), no `WGL_ARB_render_texture`, no
+  `WGL_ARB_multisample`, no float/sRGB pixel formats.
+- `wglUseFontBitmaps*`, `wglCopyContext`, `wglUseFontOutlines*`, layer planes
+  and overlays are stubs or missing.
+- `wglinfo` shows `0` for the `bf` and `ms` columns because
+  `PIXELFORMATDESCRIPTOR` has no such fields; use
+  `wglGetPixelFormatAttribivARB` for the real values.
+- Same GL limitations as the [OpenGL](#opengl) section.
   
 ## GLFW
 
