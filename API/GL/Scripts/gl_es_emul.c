@@ -136,8 +136,9 @@ static const char* const emu_arb3[] = {
     "GL_EXT_blend_func_extended",
     "GL_ARB_clip_control", "GL_ARB_shader_draw_parameters",
     "GL_EXT_memory_object", "GL_EXT_memory_object_fd",
+    "GL_ARB_shader_objects", "GL_ARB_vertex_shader", "GL_ARB_fragment_shader",
     "GL_EXT_semaphore", "GL_EXT_semaphore_fd", 
-    /* from here: last 12, only on 4.3+ (see EMU_N3) */
+    /* from here: last 30, only on 4.3+ (see EMU_N3) */
     "GL_ARB_compute_shader", "GL_ARB_shader_storage_buffer_object", "GL_ARB_shader_image_load_store",
     "GL_ARB_shader_atomic_counters", "GL_ARB_program_interface_query", "GL_ARB_explicit_uniform_location",
     "GL_ARB_vertex_attrib_binding", "GL_ARB_framebuffer_no_attachments", "GL_ARB_texture_storage_multisample",
@@ -2291,6 +2292,69 @@ GLC void glGetCompressedTextureSubImage(unsigned tex, int level, int xo, int yo,
         fprintf(stderr, "[gl_emul] glGetCompressedTextureSubImage is not supported on ES (ignored)\n");
 }
 
+/* ===== Q) ARB_shader_objects: generic handle (shader+program) over ES ===== */
+typedef unsigned char (*Q_is)(unsigned);
+typedef unsigned (*Q_crs)(unsigned);
+typedef unsigned (*Q_crp)(void);
+typedef void (*Q_u)(unsigned);
+typedef void (*Q_uu)(unsigned, unsigned);
+typedef void (*Q_giv)(unsigned, unsigned, int*);
+typedef void (*Q_log)(unsigned, int, int*, char*);
+typedef void (*Q_att)(unsigned, int, int*, unsigned*);
+
+#define QA_PROGRAM_OBJECT 0x8B40
+#define QA_SHADER_OBJECT  0x8B48
+#define QA_OBJECT_TYPE    0x8B4E
+
+static int qa_isprog(unsigned h) { return h && RP(glIsProgram, Q_is)(h); }
+
+GLC unsigned glCreateShaderObjectARB(unsigned type) { return RP(glCreateShader, Q_crs)(type); }
+GLC unsigned glCreateProgramObjectARB(void)         { return RP(glCreateProgram, Q_crp)(); }
+
+GLC void glDeleteObjectARB(unsigned h) {
+    if (!h) return;                                   /* spec: 0 is ignored */
+    if (qa_isprog(h)) glDeleteProgram(h);             /* our wrapper (cc_forget/dsb) */
+    else if (RP(glIsShader, Q_is)(h)) RP(glDeleteShader, Q_u)(h);
+}
+
+GLC unsigned glGetHandleARB(unsigned pname) {
+    int p = 0;
+    if (pname != QA_PROGRAM_OBJECT) return 0;
+    RP(glGetIntegerv, F_geti)(0x8B8D, &p);            /* CURRENT_PROGRAM */
+    return (unsigned)p;
+}
+
+GLC void glAttachObjectARB(unsigned c, unsigned o) { RP(glAttachShader, Q_uu)(c, o); }
+GLC void glDetachObjectARB(unsigned c, unsigned o) { RP(glDetachShader, Q_uu)(c, o); }
+
+/* route through our glShaderSource so GLSL translation is applied */
+GLC void glShaderSourceARB(unsigned sh, int n, const char* const* s, const int* len) {
+    glShaderSource(sh, n, s, len);
+}
+GLC void glUseProgramObjectARB(unsigned p) { glUseProgram(p); }   /* keeps cc_apply/dsb */
+
+GLC void glGetObjectParameterivARB(unsigned obj, unsigned pname, int* v) {
+    int isp = qa_isprog(obj);
+    if (pname == QA_OBJECT_TYPE) { *v = isp ? QA_PROGRAM_OBJECT : QA_SHADER_OBJECT; return; }
+    /* remaining tokens (0x8B80..0x8B88, SUBTYPE=0x8B4F=SHADER_TYPE) match core */
+    if (isp) RP(glGetProgramiv, Q_giv)(obj, pname, v);
+    else     RP(glGetShaderiv,  Q_giv)(obj, pname, v);
+}
+
+GLC void glGetObjectParameterfvARB(unsigned obj, unsigned pname, float* v) {
+    int i = 0;
+    glGetObjectParameterivARB(obj, pname, &i);
+    *v = (float)i;
+}
+
+GLC void glGetInfoLogARB(unsigned obj, int max, int* len, char* log) {
+    if (qa_isprog(obj)) RP(glGetProgramInfoLog, Q_log)(obj, max, len, log);
+    else                RP(glGetShaderInfoLog,  Q_log)(obj, max, len, log);
+}
+
+GLC void glGetAttachedObjectsARB(unsigned c, int max, int* count, unsigned* o) {
+    RP(glGetAttachedShaders, Q_att)(c, max, count, o);
+}
       
 #include "gl_extmem.c"
 #include "gl_es_alias.c"

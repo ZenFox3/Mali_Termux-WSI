@@ -11,6 +11,10 @@
      VULKAN_NOSHM=1             disables MIT-SHM for CPU copy
      VULKAN_HEADLESS_DUMP=dir   dumps rendered frames as PPM files in headless mode               */
 
+#ifndef VK_USE_PLATFORM_ANDROID_KHR
+#define VK_USE_PLATFORM_ANDROID_KHR
+#endif
+
 #ifndef _WIN32
 #ifndef VK_USE_PLATFORM_XCB_KHR
 #define VK_USE_PLATFORM_XCB_KHR
@@ -18,10 +22,6 @@
 
 #ifndef VK_USE_PLATFORM_WAYLAND_KHR
 #define VK_USE_PLATFORM_WAYLAND_KHR
-#endif
-
-#ifndef VK_USE_PLATFORM_ANDROID_KHR
-#define VK_USE_PLATFORM_ANDROID_KHR
 #endif
 #else
 #ifndef VK_USE_PLATFORM_WIN32_KHR
@@ -69,7 +69,11 @@
 #endif
 #include <vulkan/vk_layer.h>
 
+#ifdef _WIN32
+#include "mali_loader_stub.h"
+#else
 #include "mali_loader.h"
+#endif
 
 #ifndef shim_dlclose
 #define shim_dlclose dlclose
@@ -1520,7 +1524,7 @@ static VkResult wsi_build_zc(wsi_swapchain* s, const VkSwapchainCreateInfoKHR* c
         VkAndroidHardwareBufferFormatPropertiesANDROID fp = {
             .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID };
         VkAndroidHardwareBufferPropertiesANDROID ap = {
-            .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID, .pNext = &fp };
+            .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID, .pNext = &fp };
         if ((r = w.GetAndroidHardwareBufferPropertiesANDROID(dev, s->ahb[i], &ap))) return r;
         if (!ap.memoryTypeBits)
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -2677,7 +2681,9 @@ static const wsi_ov wsi_inst_ov[] = {
     OV("vkGetPhysicalDeviceSurfaceFormats2KHR",      wsi_GetPDSurfaceFormats2KHR),
     OV("vkGetPhysicalDeviceFeatures2",    wsi_GetPhysicalDeviceFeatures2),
     OV("vkGetPhysicalDeviceFeatures2KHR", wsi_GetPhysicalDeviceFeatures2),
+  #ifndef _WIN32
   OV("vkCreateAndroidSurfaceKHR", wsi_CreateAndroidSurfaceKHR),
+#endif
     { NULL, NULL }
 };
 
