@@ -1,5 +1,6 @@
 /* gl_desktop_ext.c - missing desktop functions in ES (included by glx_shim.c after gl_es_emul.c) */
 #include <stdio.h>
+#include <limits.h>
 
 typedef void (*F_mda)(unsigned, const int*, const int*, int);
 static void ad_dump(unsigned, int, int, int, int, int, int, unsigned);
@@ -133,9 +134,15 @@ GLC void glDrawElements(unsigned mode, int count, unsigned type, const void* ind
 }
 
 GLC void glTexImage2D(unsigned t, int l, int i, int w, int h, int b, unsigned f, unsigned ty, const void* p) {
+    /* --- desktop formats rejected by ES (picom: default_mask, masks, brightness, high-bit pixmap) --- */
+    if (i == 0x1903 && ty == 0x1401) i = 0x8229;                 /* GL_RED + UBYTE -> R8 */
+    if (i == 0x8229 && f == 0x1908 && !p) f = 0x1903;            /* R8 + RGBA -> RED (masks, gl_new_image) */
+    if (i == 0x8051 && f == 0x80E0) f = 0x1907;                  /* RGB8 + BGR -> RGB (brightness) */
+    if (i == 0x805B && !p) { i = 0x881A; ty = 0x140B; f = 0x1908; } /* RGBA16 -> RGBA16F (high-bit pixmap) */
+
     if (f == 0x80E1) {                                   /* GL_BGRA */
         if (ty == 0x8367) ty = 0x1401;                   /* UNSIGNED_INT_8_8_8_8_REV -> UNSIGNED_BYTE */
-        if (i == 0x1908 || i == 0x8058) i = 0x80E1;      /* internal = BGRA_EXT (ES cere format == internal) */
+        if (i == 0x1908 || i == 0x8058) i = 0x80E1;      /* internal = BGRA_EXT */
     }
     RP(glTexImage2D, F_teximg)(t1d(t), l, i, w, h, b, f, ty, p);
     if (t == 0x84F5 && l == 0 && dx_emulated()) {
@@ -145,8 +152,73 @@ GLC void glTexImage2D(unsigned t, int l, int i, int w, int h, int b, unsigned f,
     }
 }
 
+
+static int dx_rgb_subimage(unsigned t, int l, int xo, int yo, int w, int h, const void* p) {
+    t = t1d(t);
+    if (!dx_emulated() || t != 0x0DE1 || w <= 0 || h <= 0) return 0;
+
+    int ifmt = 0;
+    RP(glGetTexLevelParameteriv, F_gtlp)(t, l, 0x1003, &ifmt);
+    if (ifmt != 0x1908 && ifmt != 0x8058) return 0; /* RGBA / RGBA8 */
+
+    int alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0, pbo = 0;
+    RP(glGetIntegerv, F_geti)(0x0CF5, &alignment);
+    RP(glGetIntegerv, F_geti)(0x0CF2, &row_length);
+    RP(glGetIntegerv, F_geti)(0x0CF3, &skip_rows);
+    RP(glGetIntegerv, F_geti)(0x0CF4, &skip_pixels);
+    RP(glGetIntegerv, F_geti)(0x88EF, &pbo);
+    if ((!p && !pbo) || alignment <= 0 || row_length < 0 || skip_rows < 0 || skip_pixels < 0) return 0;
+
+    size_t row_bytes, stride, skip, span, src_size, dst_size;
+    if (__builtin_mul_overflow((size_t)(row_length ? row_length : w), 3u, &row_bytes) ||
+        __builtin_add_overflow(row_bytes, (size_t)alignment - 1u, &stride) ||
+        __builtin_mul_overflow(stride / (size_t)alignment, (size_t)alignment, &stride) ||
+        __builtin_mul_overflow((size_t)skip_rows, stride, &skip) ||
+        __builtin_mul_overflow((size_t)skip_pixels, 3u, &src_size) ||
+        __builtin_add_overflow(skip, src_size, &skip) ||
+        __builtin_mul_overflow((size_t)(h - 1), stride, &span) ||
+        __builtin_mul_overflow((size_t)w, 3u, &src_size) ||
+        __builtin_add_overflow(span, src_size, &span) ||
+        __builtin_add_overflow(skip, span, &src_size) ||
+        __builtin_mul_overflow((size_t)w, (size_t)h, &dst_size) ||
+        __builtin_mul_overflow(dst_size, 4u, &dst_size)) return 0;
+
+    const unsigned char* src = p;
+    void* mapped = NULL;
+    if (pbo) {
+        uintptr_t offset = (uintptr_t)p;
+        if (offset > LONG_MAX || src_size > (size_t)LONG_MAX - offset) return 0;
+        mapped = RP(glMapBufferRange, F_mapr)(0x88EC, (long)offset, (long)src_size, 0x0001);
+        if (!mapped) return 0;
+        src = mapped;
+    }
+
+    unsigned char* rgba = malloc(dst_size);
+    if (rgba) {
+        src += skip;
+        for (int y = 0; y < h; y++) {
+            const unsigned char* row = src + (size_t)y * stride;
+            unsigned char* out = rgba + (size_t)y * (size_t)w * 4u;
+            for (int x = 0; x < w; x++) {
+                out[4 * x] = row[3 * x]; out[4 * x + 1] = row[3 * x + 1];
+                out[4 * x + 2] = row[3 * x + 2]; out[4 * x + 3] = 255;
+            }
+        }
+    }
+    if (mapped) RP(glUnmapBuffer, F_unmap)(0x88EC);
+    if (!rgba) return 0;
+
+    int unpack[7];
+    cs_ps_begin(unpack);
+    RP(glTexSubImage2D, F_teximg)(t, l, xo, yo, w, h, 0x1908, 0x1401, rgba);
+    cs_ps_end(unpack);
+    free(rgba);
+    return 1;
+}
+
 GLC void glTexSubImage2D(unsigned t, int l, int xo, int yo, int w, int h, unsigned f, unsigned ty, const void* p) {
     if (f == 0x80E1 && ty == 0x8367) ty = 0x1401;
-    RP(glTexSubImage2D, F_teximg)(t1d(t), l, xo, yo, w, h, f, ty, p);
+    if (f != 0x1907 || ty != 0x1401 || !dx_rgb_subimage(t, l, xo, yo, w, h, p))
+        RP(glTexSubImage2D, F_teximg)(t1d(t), l, xo, yo, w, h, f, ty, p);
     if (t == 0x0DE1) ad_dump(0x0DE1, l, xo, yo, 0, w, h, f);
 }

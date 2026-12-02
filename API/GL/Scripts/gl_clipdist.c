@@ -92,13 +92,18 @@ GLC void glDetachShader(unsigned prog, unsigned sh) {
             if (P->att[i] == sh) { P->att[i] = P->att[--P->n]; break; }
     }
     pthread_mutex_unlock(&sh_mu);
-    RP(glDetachShader, F_uiui)(prog, sh);
+
+    unsigned a[16]; int c = 0, here = 0;
+    RP(glGetAttachedShaders, DF_gas)(prog, 16, &c, a);
+    for (int i = 0; i < c; i++) if (a[i] == sh) here = 1;
+    if (here) RP(glDetachShader, F_uiui)(prog, sh);
 }
 
 GLC void glLinkProgram(unsigned prog) {
     unsigned att[CD_MAXSH];
     int cdn[CD_MAXSH], na = 0, N = 0;
 
+    df_prepare(prog);                                    /* merge deferred shaders */
     cd_restore(prog);                                    /* relink: start from the application's shaders */
     pthread_mutex_lock(&sh_mu);
     if (prog < cd_pr_cap) {
@@ -156,3 +161,4 @@ GLC void glLinkProgram(unsigned prog) {
     if (prog == cc_prog) cc_apply();
     dsb_on_link(prog);
 }
+

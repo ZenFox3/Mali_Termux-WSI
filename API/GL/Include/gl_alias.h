@@ -46,7 +46,7 @@ static inline void* gla_sym(const char* base) {
     if (g_mali_handle)
         for (int i = 0; i < 4; i++) {
             snprintf(n, sizeof n, "%s%s", base, suf[i]);
-            void* p = dlsym(g_mali_handle, n);
+            void* p = shim_dlsym(g_mali_handle, n);
             if (p) return p;
         }
     for (int i = 0; i < 4; i++) {
@@ -126,8 +126,7 @@ GLC void glDrawBuffer(GLenum mode) {
     void (*db)(GLsizei, const GLenum*) = GLA(DrawBuffers, void(*)(GLsizei, const GLenum*));
     if (!db) return;                                    /* ES1/ES2: does not exist, ignored */
     GLenum b = mode;
-    if (mode == 0x0404 /*FRONT*/ || mode == 0x0405 /*BACK*/ || mode == 0x0408 /*FRONT_AND_BACK*/ ||
-        mode == 0x0406 /*LEFT*/  || mode == 0x0407 /*RIGHT*/)
+    if (mode >= 0x0400 /*FRONT_LEFT*/ && mode <= 0x0408 /*FRONT_AND_BACK*/)
         b = 0x8CE0;                                     /* GL_COLOR_ATTACHMENT0 */
     db(1, &b);
 }

@@ -91,7 +91,6 @@ static int gl_emu_profile(int g) {
 }
 
 static const char* gl_glsl_for(int g) {
-    if (ae_detect() == 1) return "";
     
     switch (g) { 
         case 11:  return "";
@@ -136,11 +135,11 @@ static const char* const emu_arb3[] = {
     "GL_EXT_blend_func_extended",
     "GL_ARB_clip_control", "GL_ARB_shader_draw_parameters",
     "GL_EXT_memory_object", "GL_EXT_memory_object_fd",
-    "GL_ARB_shader_objects", "GL_ARB_vertex_shader", "GL_ARB_fragment_shader",
-    "GL_EXT_semaphore", "GL_EXT_semaphore_fd", 
+    "GL_ARB_shader_objects", "GL_ARB_vertex_shader", "GL_ARB_fragment_shader", "GL_ARB_shading_language_100",
+    "GL_EXT_semaphore", "GL_EXT_semaphore_fd", "GL_ARB_explicit_uniform_location",
     /* from here: last 30, only on 4.3+ (see EMU_N3) */
     "GL_ARB_compute_shader", "GL_ARB_shader_storage_buffer_object", "GL_ARB_shader_image_load_store",
-    "GL_ARB_shader_atomic_counters", "GL_ARB_program_interface_query", "GL_ARB_explicit_uniform_location",
+    "GL_ARB_shader_atomic_counters", "GL_ARB_program_interface_query",
     "GL_ARB_vertex_attrib_binding", "GL_ARB_framebuffer_no_attachments", "GL_ARB_texture_storage_multisample",
     "GL_ARB_draw_indirect", "GL_ARB_ES3_1_compatibility", "GL_ARB_clear_buffer_object", "GL_ARB_direct_state_access", "GL_ARB_query_buffer_object", "GL_ARB_gl_spirv", "GL_ARB_spirv_extensions",
     "GL_ARB_conditional_render_inverted", "GL_ARB_cull_distance", "GL_ARB_derivative_control",
@@ -151,7 +150,7 @@ static const char* const emu_arb3[] = {
 };
 
 #define EMU_ALL  ((int)(sizeof emu_arb3 / sizeof emu_arb3[0]))
-#define EMU_N3 (gl43() ? EMU_ALL : EMU_ALL - 30)
+#define EMU_N3 (gl43() ? EMU_ALL : EMU_ALL - 29)
 
 static const char emu_arb1[] =
     " GL_ARB_multitexture GL_ARB_vertex_buffer_object GL_ARB_texture_env_combine"
@@ -703,8 +702,11 @@ GLC const unsigned char* glGetString(unsigned name) {
                 
                 if (ver == 1) 
                     snprintf(ext[ver] + n, sizeof ext[ver] - n, "%s", emu_arb1);
-                else if (ver == 2) 
-                    snprintf(ext[ver] + n, sizeof ext[ver] - n, "%s", emu_arb2);
+                else if (ver == 2) {
+                    n += (size_t)snprintf(ext[ver] + n, sizeof ext[ver] - n, "%s", emu_arb2);
+                    if (n < sizeof ext[ver] && strstr((const char*)r, "GL_OES_packed_depth_stencil"))
+                        snprintf(ext[ver] + n, sizeof ext[ver] - n, " GL_EXT_packed_depth_stencil");
+                }
                 else 
                     for (int i = 0; i < EMU_N3 && n < sizeof ext[ver] - 48; i++)
                         n += (size_t)snprintf(ext[ver] + n, sizeof ext[ver] - n, " %s", emu_arb3[i]);
@@ -1092,8 +1094,6 @@ static char* xs_rewrite(const char* src);
 
 #include "gl_dsb.c"
 
-static __thread int gl_last_dsb;
-
 /* ===== E7) Fixed-function GLSL 1.10/1.20 built-ins -> xl_* ===== */
 static const char* const leg_nm[][3] = {
     { "gl_Vertex",                   "xl_Vertex",                   "attribute vec4 xl_Vertex;" },
@@ -1150,7 +1150,8 @@ static void gl_strip_depth_layout(char* b, size_t n) {
     }
 }
 
-  static char* gl_expand_paste(const char* src);
+static char* gl_expand_paste(const char* src);
+static char* ts_wrap(char* s);
   
 static char* glsl_to_es(const char* src) {
     static int said; if (!said && gl_emul_debug_enabled()) { said = 1; fprintf(stderr, "[glsl] build: dsb-vertex-fix\n"); }
@@ -1170,7 +1171,8 @@ static char* glsl_to_es(const char* src) {
     char dn0[48] = {0}, dn1[48] = {0};
     int dsb = 0;
     int cc = 0;
-      int has_bi = 0, has_bv = 0, has_di = 0;
+    int has_bi = 0, has_bv = 0, has_di = 0;
+    int has_fc = 0;
     size_t blen = strlen(start);
     char* hdr  = malloc(blen + 64);
     char* body = malloc(blen + 1);
@@ -1204,6 +1206,7 @@ static char* glsl_to_es(const char* src) {
         } else { memcpy(body + bn, p, L); bn += L; }
         p += L;
     }
+    body[bn] = 0;          /* null-terminate before any strlen/string operations on body */
     if (legacy) {
         gl_blank_word(body, bn, "centroid");
         if (gl_word(body, bn, "sampler1D")) {
@@ -1214,13 +1217,19 @@ static char* glsl_to_es(const char* src) {
     } 
     else {
         gl_blank_word(body, bn, "noperspective");
+        gl_rep_word(body, bn, "texture2D",     "texture  ");
+        gl_rep_word(body, bn, "texture3D",     "texture  ");
+        gl_rep_word(body, bn, "textureCube",   "texture    ");
+        gl_rep_word(body, bn, "texture2DLod",  "textureLod  ");
+        gl_rep_word(body, bn, "texture2DProj", "textureProj  ");
+        { char* w = ts_wrap(body); if (w != body) { free(body); body = w; bn = strlen(w); } }
         gl_strip_depth_layout(body, bn);
-       if (gl_word(body, bn, "gl_Position")) {
-         body[bn] = 0;
-char* pe = gl_expand_paste(body);
-if (pe) { free(body); body = pe; bn = strlen(pe); }
+        if (gl_word(body, bn, "gl_Position")) {
+            body[bn] = 0;
+            char* pe = gl_expand_paste(body);
+            if (pe) { free(body); body = pe; bn = strlen(pe); }
 
-char* r = xs_rewrite(body);
+            char* r = xs_rewrite(body);
             if (r) {
                 free(body); body = r; bn = strlen(r);
                 if (bn > blen) {
@@ -1230,10 +1239,10 @@ char* r = xs_rewrite(body);
                     out = o2;
                 }
             }
-                }
+        }
         has1d = s1d_apply(body, bn);
         
-        /* Filtrat activare TEXTURE_RECT */
+        /* filter TEXTURE_RECT activation */
         int rect_active = !strstr(start, "WR_FEATURE_TEXTURE_RECT") ||
                           strstr(start, "#define WR_FEATURE_TEXTURE_RECT");
         has2r = sx_apply(body, bn, sx_t2r, 3, sx_f2r, rect_active ? 3 : 0);
@@ -1243,7 +1252,7 @@ char* r = xs_rewrite(body);
         if (!cd && !strstr(start, "#define WR_FRAGMENT_SHADER") &&
             !gl_word(body, bn, "fragColor") &&
             gl_word(body, bn, "gl_Position") && gl_word(body, bn, "main")) {
-            gl_rep_word(body, bn, "main", "xcc_");   /* "main" are 4 litere, la fel ca "xcc_" */
+            gl_rep_word(body, bn, "main", "xcc_");   /* "main" is 4 chars, matching "xcc_" */
             cc = 1;
         }
         int dsb_ok = !strstr(start, "#define WR_VERTEX_SHADER");
@@ -1252,7 +1261,7 @@ char* r = xs_rewrite(body);
             dsb_ok = 0;
         dsb = dsb_ok ? dsb_find(body, bn, dn0, dn1) : 0;
         gl_warn_unsupported(body, bn);
-              /* ARB_shader_draw_parameters -> uniforms */
+        /* ARB_shader_draw_parameters -> uniforms */
         has_bi = gl_word(body, bn, "gl_BaseInstanceARB");
         has_bv = gl_word(body, bn, "gl_BaseVertexARB");
         has_di = gl_word(body, bn, "gl_DrawIDARB");
@@ -1260,9 +1269,15 @@ char* r = xs_rewrite(body);
         if (has_bi) gl_rep_word(body, bn, "gl_BaseInstanceARB", "xl_BaseInstance   ");
         if (has_bv) gl_rep_word(body, bn, "gl_BaseVertexARB",   "xl_BaseVertex  ");
         if (has_di) gl_rep_word(body, bn, "gl_DrawIDARB",       "xl_DrawID   ");
+        has_fc = gl_word(body, bn, "gl_FragColor") && !gl_word(body, bn, "gl_FragData");
+        if (has_fc) gl_rep_word(body, bn, "gl_FragColor", "xl_FragColor");  /* 12 letters = 12 letters */
     }
 
     size_t on = (size_t)sprintf(out, legacy ? "#version 100\n" : "#version 320 es\n");
+    if (legacy && !gl_has(hdr, hn, "GL_OES_standard_derivatives") &&
+        (gl_word(body, bn, "dFdx") || gl_word(body, bn, "dFdy") || gl_word(body, bn, "fwidth"))) {
+        on += (size_t)sprintf(out + on, "#extension GL_OES_standard_derivatives : enable\n");
+    }
     if (dsb) {
         on += (size_t)sprintf(out + on, "#extension GL_ARM_shader_framebuffer_fetch : require\n");
     }
@@ -1291,10 +1306,11 @@ char* r = xs_rewrite(body);
         if (has_bi) on += (size_t)sprintf(out + on, "uniform int xl_BaseInstance;\n");
         if (has_bv) on += (size_t)sprintf(out + on, "uniform int xl_BaseVertex;\n");
         if (has_di) on += (size_t)sprintf(out + on, "const int xl_DrawID = 0;\n");
+        if (has_fc) on += (size_t)sprintf(out + on, "layout(location = 0) out vec4 xl_FragColor;\n");
         on += (size_t)sprintf(out + on, "#line 2\n");
     }
 
-    // --- Shader Patching Test (Injecție Debug FS) ---
+    /* --- Shader Patching Test (FS Debug Injection) --- */
     size_t body_start = on;
     memcpy(out + on, body, bn); on += bn; out[on] = 0;
     if (cc) on += (size_t)sprintf(out + on,
@@ -1314,7 +1330,7 @@ char* r = xs_rewrite(body);
             if (m == 1)      on += (size_t)sprintf(out + on, "vec4(fract(%s*64.0),0.0,1.0);}\n", uv);
             else if (m == 2) on += (size_t)sprintf(out + on, "vec4(vec3(texture(sColor0,clamp(%s,%s.xy,%s.zw)).r),1.0);}\n", uv, bd, bd);
             else             on += (size_t)sprintf(out + on, "vec4(vec3(texture(sColor0,%s).r),1.0);}\n", uv);
-            if (gl_emul_debug_enabled()) fprintf(stderr, "[fs-test] mod %d pe shaderul de text (%s,%s)\n", m, uv, bd);
+            if (gl_emul_debug_enabled()) fprintf(stderr, "[fs-test] mode %d on text shader (%s,%s)\n", m, uv, bd);
         }
     }
 
@@ -1322,7 +1338,7 @@ char* r = xs_rewrite(body);
         on += dsb_emit(out + on, dn0, dn1);
     }
 
-    {   /* DEBUG: GLX_FS_DBG=1..5, doar pentru ps_text_run (fragment) */
+    {   /* DEBUG: GLX_FS_DBG=1..5, only for ps_text_run (fragment) */
         const char* dbg = getenv("GLX_FS_DBG");
         const char* pat = "frag.color = v_color * mask;";
         if (dbg && !legacy && strstr(start, "// shader: ps_text_run") && strstr(start, "#define WR_FRAGMENT_SHADER")) {
@@ -1338,7 +1354,7 @@ char* r = xs_rewrite(body);
             if (at && on + rl + 64 < blen * 2 + 8000) {
                 memmove(at + rl, at + pl, strlen(at + pl) + 1);
                 memcpy(at, rep, rl);
-                fprintf(stderr, "[fs-dbg] mod %d aplicat pe ps_text_run\n", m);
+                fprintf(stderr, "[fs-dbg] mode %d applied on ps_text_run\n", m);
             }
         }
     }
@@ -1363,6 +1379,90 @@ char* r = xs_rewrite(body);
   
 static void cd_note(unsigned sh, int n);
 
+/* ===== Uniform initializers (desktop GLSL 4.30) -> glUniform at first use ===== */
+typedef struct { unsigned sh; char type[16], name[48], val[96]; } ud_ent;
+static ud_ent ud_tab[256];
+static int ud_n;
+static unsigned char ud_done[4096];
+typedef void (*UD_f1)(int, float);
+typedef void (*UD_f3)(int, float, float, float);
+typedef void (*UD_f4)(int, float, float, float, float);
+typedef void (*UD_u1)(int, unsigned);
+typedef void (*UD_gas)(unsigned, int, int*, unsigned*);
+typedef void (*UD_i1)(int, int);
+  
+static size_t ud_id(const char* b, size_t i, size_t n, char* o, size_t max) {
+    size_t k = i;
+    while (k < n && gl_idch(b[k])) k++;
+    size_t l = k - i;
+    if (o) { if (l >= max) l = max - 1; memcpy(o, b + i, l); o[l] = 0; }
+    return k;
+}
+
+static void ud_strip(unsigned sh, char* b) {
+    size_t n = strlen(b);
+    for (size_t i = 0; i + 7 < n; i++) {
+        if (memcmp(b + i, "uniform", 7) || (i && gl_idch(b[i - 1])) || gl_idch(b[i + 7])) continue;
+        size_t j = i + 7;
+        char type[16], name[48];
+        while (j < n && s1d_ws(b[j])) j++;
+        j = ud_id(b, j, n, type, sizeof type);
+        if (!strcmp(type, "highp") || !strcmp(type, "mediump") || !strcmp(type, "lowp")) {
+            while (j < n && s1d_ws(b[j])) j++;
+            j = ud_id(b, j, n, type, sizeof type);
+        }
+        while (j < n && s1d_ws(b[j])) j++;
+        j = ud_id(b, j, n, name, sizeof name);
+        while (j < n && s1d_ws(b[j])) j++;
+        if (j >= n || b[j] != '=') continue;
+        size_t e = j;
+        while (e < n && b[e] != ';') e++;
+        if (e >= n) return;
+        if (ud_n < 256) {
+            ud_ent* u = &ud_tab[ud_n++];
+            u->sh = sh;
+            snprintf(u->type, sizeof u->type, "%s", type);
+            snprintf(u->name, sizeof u->name, "%s", name);
+            size_t l = e - j - 1; if (l > 95) l = 95;
+            memcpy(u->val, b + j + 1, l); u->val[l] = 0;
+        }
+        for (size_t z = j; z < e; z++) if (b[z] != '\n') b[z] = ' ';
+    }
+}
+
+static void ud_apply_one(unsigned prog, const ud_ent* u) {
+    int loc = RP(glGetUniformLocation, CC_gul)(prog, u->name);
+    if (loc < 0) return;
+    float f[4] = {0, 0, 0, 0}; int nf = 0;
+    const char* p = strchr(u->val, '(');
+    p = p ? p + 1 : u->val;
+    if (!strncmp(u->val, " true", 5) || strstr(u->val, "true")) f[nf++] = 1;
+    else for (; *p && nf < 4; ) {
+        if ((*p >= '0' && *p <= '9') || *p == '.' || *p == '-') {
+            char* e; f[nf++] = strtof(p, &e); p = e > p ? e : p + 1;
+        } else p++;
+    }
+    if (!nf) return;
+    if (nf == 1) f[1] = f[2] = f[3] = f[0];
+    const char* t = u->type;
+    if (!strcmp(t, "float"))       RP(glUniform1f, UD_f1)(loc, f[0]);
+    else if (!strcmp(t, "int") || !strcmp(t, "bool")) RP(glUniform1i, UD_i1)(loc, (int)f[0]);
+    else if (!strcmp(t, "uint"))   RP(glUniform1ui, UD_u1)(loc, (unsigned)f[0]);
+    else if (!strcmp(t, "vec2"))   RP(glUniform2f, CC_u2f)(loc, f[0], f[1]);
+    else if (!strcmp(t, "vec3"))   RP(glUniform3f, UD_f3)(loc, f[0], f[1], f[2]);
+    else if (!strcmp(t, "vec4"))   RP(glUniform4f, UD_f4)(loc, f[0], f[1], f[2], f[3]);
+}
+
+static void ud_apply(unsigned prog) {
+    if (!ud_n || prog >= sizeof ud_done || ud_done[prog]) return;
+    ud_done[prog] = 1;
+    unsigned sh[8]; int cnt = 0;
+    RP(glGetAttachedShaders, UD_gas)(prog, 8, &cnt, sh);
+    for (int i = 0; i < cnt; i++)
+        for (int k = 0; k < ud_n; k++)
+            if (ud_tab[k].sh == sh[i]) ud_apply_one(prog, &ud_tab[k]);
+}
+  
 GLC void glShaderSource(unsigned sh, int n, const char* const* str, const int* len) {
     size_t tot = 1;
     for (int i = 0; i < n; i++) tot += (len && len[i] >= 0) ? (size_t)len[i] : strlen(str[i]);
@@ -1374,20 +1474,36 @@ GLC void glShaderSource(unsigned sh, int n, const char* const* str, const int* l
         memcpy(j + k, str[i], l); k += l;
     }
     j[k] = 0;
+    if (sh < sizeof df_flag) df_flag[sh] = 0;
+    if (getenv("GLX_SRC_DUMP"))
+        fprintf(stderr, "[src] sh=%u n=%d len=%zu has_def=%d\n", sh, n, k,
+                strstr(j, "window_shader()") && strstr(j, "window_shader() {") ? 1 : 0);
+    for (int i = 0; i < n; i++)
+        if (getenv("GLX_SRC_DUMP"))
+            fprintf(stderr, "[src] part %d: %.80s...\n", i, str[i]);
+
     gl_last_cd = 0;
     gl_last_dsb = 0;
 
     char* t = (emu_ver() >= 2) ? glsl_to_es(j) : NULL;
-if (t) {
-    char* px = gl_expand_paste(t);
-    if (px) { free(t); t = px; }
-}
+    if (t) {
+        char* px = gl_expand_paste(t);
+        if (px) { free(t); t = px; }
+    }
+    if (t) {
+        for (int idx = 0; idx < ud_n; ) {
+            if (ud_tab[idx].sh == sh) ud_tab[idx] = ud_tab[--ud_n];
+            else idx++;
+        }
+        ud_strip(sh, t);
+    }
+
     cd_note(sh, t ? gl_last_cd : 0);
     dsb_note(sh, t ? gl_last_dsb : 0);
 
     const char* s = t ? t : j;
 
-    /* --- INJECȚIE DUMP SHADER DE TEXT (GLX_DUMP_TEXT) --- */
+    /* --- TEXT SHADER DUMP INJECTION (GLX_DUMP_TEXT) --- */
     if (getenv("GLX_DUMP_TEXT") && t && strstr(j, "COLOR_MODE_ALPHA") && strstr(j, "WR_FEATURE_ALPHA_PASS")) {
         const char* d = getenv("TMPDIR"); if (!d) d = ".";
         char fn[256];
@@ -1396,11 +1512,11 @@ if (t) {
         if (f) {
             fputs("// ===== ORIGINAL =====\n", f);
             fputs(j, f);
-            fputs("\n// ===== TRADUS =====\n", f);
+            fputs("\n// ===== TRANSLATED =====\n", f);
             fputs(s, f);
             fclose(f);
             if (gl_emul_debug_enabled()) {
-                fprintf(stderr, "[dump-text] Salvat shader text ID %u in %s\n", sh, fn);
+                fprintf(stderr, "[dump-text] Saved text shader ID %u to %s\n", sh, fn);
             }
         }
     }
@@ -1414,10 +1530,14 @@ if (t) {
 
 static void ad_install(void);
 
-GLC void glDeleteProgram(unsigned p) { cc_forget(p); dsb_on_delete(p); RP(glDeleteProgram, F_ui)(p); }
+GLC void glDeleteProgram(unsigned p) {
+    if (p < sizeof ud_done) ud_done[p] = 0;
+    cc_forget(p); dsb_on_delete(p); RP(glDeleteProgram, F_ui)(p);
+}
 GLC void glUseProgram(unsigned p) {
     cc_prog = p; ad_install(); dl_install();
     RP(glUseProgram, F_ui)(p); dsb_on_use(p); cc_apply();
+    if (p) ud_apply(p);
 }
 
 /* ===== F) Texture 1D Emulation & Buffer Reading Functions ===== */
@@ -1446,7 +1566,14 @@ typedef void (*T1_ts2)(unsigned, int, unsigned, int, int);
 
 GLC void glTexParameteri(unsigned t, unsigned p, int v)           { if (p == 0x9580) return; RP(glTexParameteri, T1_pi)(t1d(t), p, v); }
 GLC void glTexParameterf(unsigned t, unsigned p, float v)         { if (p == 0x9580) return; RP(glTexParameterf, T1_pf)(t1d(t), p, v); }
-GLC void glTexParameteriv(unsigned t, unsigned p, const int* v)   { if (p == 0x9580) return; RP(glTexParameteriv, T1_piv)(t1d(t), p, v); }
+GLC void glTexParameteriv(unsigned t, unsigned p, const int* v) {
+    if (p == 0x9580) return;
+    if (p == 0x8E46) {                                   /* SWIZZLE_RGBA -> R,G,B,A separated */
+        for (int k = 0; k < 4; k++) RP(glTexParameteri, T1_pi)(t1d(t), 0x8E42 + k, v[k]);
+        return;
+    }
+    RP(glTexParameteriv, T1_piv)(t1d(t), p, v);
+}
 GLC void glTexParameterfv(unsigned t, unsigned p, const float* v) { if (p == 0x9580) return; RP(glTexParameterfv, T1_pfv)(t1d(t), p, v); }
 GLC void glGetTexParameteriv(unsigned t, unsigned p, int* v)      { if (p == 0x9580) { *v = 0x9584; return; } RP(glGetTexParameteriv, T1_giv)(t1d(t), p, v); }
 GLC void glGetTexParameterfv(unsigned t, unsigned p, float* v)    { if (p == 0x9580) { *v = (float)0x9584; return; } RP(glGetTexParameterfv, T1_gfv)(t1d(t), p, v); }
@@ -2146,7 +2273,7 @@ GLC void glDrawBuffers(int n, const unsigned* b) {
     if (n > 16) n = 16;
     for (int i = 0; i < n; i++) {
         unsigned m = b[i];
-        if (is_def && (m == 0x0405 || m == 0x0404 || m == 0x0400 || m == 0x0401))
+        if (is_def && m >= 0x0400 /*FRONT_LEFT*/ && m <= 0x0408 /*FRONT_AND_BACK*/)
             m = 0x8CE0;
         t[i] = m;
     }

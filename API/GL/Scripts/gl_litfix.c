@@ -128,6 +128,7 @@ static int lf_binop_adjacent(const char* s, size_t n, size_t i, size_t j) {
 static int gl_promote_line(gl_sb* b, const char* s, size_t n, int mode) {
     size_t i = 0;
     int changed = 0, br = 0;
+      int pst[32], pd = 0, pend = 0;
     while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
     if (i < n && s[i] == '#') { sb_put(b, s, n); return 0; }                 /* preprocessor directive */
     i = 0;
@@ -150,7 +151,16 @@ static int gl_promote_line(gl_sb* b, const char* s, size_t n, int mode) {
                 sb_put(b, ")", 1);
                 changed = 1; i = j; continue;
             }
-            sb_put(b, s + i, j - i);
+                        sb_put(b, s + i, j - i);
+            pend = 0;
+            {
+                static const char* const ic[] = { "ivec2","ivec3","ivec4","uvec2","uvec3","uvec4",
+                                  "texelFetch","textureSize","int","uint",
+                                  "texelFetchOffset" };
+                size_t wl = j - i;
+                for (unsigned q = 0; q < sizeof ic / sizeof ic[0]; q++)
+                    if (strlen(ic[q]) == wl && !memcmp(ic[q], s + i, wl)) { pend = 1; break; }
+            }
             i = j;
             if (is_layout) {                                                 /* layout(...): values must remain int */
                 size_t k = i;
@@ -168,6 +178,13 @@ static int gl_promote_line(gl_sb* b, const char* s, size_t n, int mode) {
             }
             continue;
         }
+                      if (c == '(') {
+            if (pd < 32) pst[pd] = pend || (pd > 0 && pst[pd - 1]);
+            pd++; pend = 0;
+        } else if (c == ')') {
+            if (pd > 0) pd--;
+            pend = 0;
+        } else if (c != ' ' && c != '\t') pend = 0;
         if (c == '[') br++;
         else if (c == ']' && br > 0) br--;
         if (lf_digit(c) || (c == '.' && i + 1 < n && lf_digit(s[i + 1]))) {
@@ -189,6 +206,7 @@ static int gl_promote_line(gl_sb* b, const char* s, size_t n, int mode) {
             }
             sb_put(b, s + i, j - i);
             if (!is_float && !is_hex && !is_u && br == 0 &&
+    !(pd > 0 && pd <= 32 && pst[pd - 1]) &&
     ((mode == LF_FLOAT) || (mode == LF_UINT && lf_binop_adjacent(s, n, i, j)))) {
                 if (mode == LF_UINT) sb_put(b, "u", 1);
                 else sb_put(b, ".0", 2);
@@ -288,6 +306,8 @@ static char* gl_promote_errors(const char* text, const char* log) {
     lf_scan_intvars(text);
     lf_err er[32];
     int ne = lf_parse_log(log, er, 32);
+    if (getenv("GLX_LITFIX_DEBUG"))
+        fprintf(stderr, "[litfix] parse: ne=%d log='%.200s'\n", ne, log);
     if (!ne) return NULL;
 
     const char* d = lf_last_line_dir(text);
@@ -307,6 +327,8 @@ static char* gl_promote_errors(const char* text, const char* log) {
         const char* e = strchr(p, '\n');
         p = e ? e + 1 : p + strlen(p);
     }
+    if (getenv("GLX_LITFIX_DEBUG"))
+        fprintf(stderr, "[litfix] base=%d nl=%d err_line=%d\n", base, nl, er[0].line);
     const char** ls = malloc((nl + 1) * sizeof *ls);
     size_t* ll = malloc((nl + 1) * sizeof *ll);
     unsigned char* mk = calloc(nl + 1, 1);
@@ -377,7 +399,6 @@ static char* gl_promote_errors(const char* text, const char* log) {
     if (!changed) { free(b.p); return NULL; }
     return b.p;
 }
-
 
 static void lf_dump_lines(const char* text, const char* log) {
     lf_err er[32];
@@ -605,7 +626,12 @@ static char* gl_expand_paste(const char* src) {
     return out.p;
 }
 
+static unsigned char df_flag[4096];   /* shaders with "not defined": deferred compilation */
+
 GLC void glCompileShader(unsigned sh) {
+    unsigned e0 = RP(glGetError, unsigned (*)(void))();
+    if (e0 && gl_emul_debug_enabled()) fprintf(stderr, "[gl-err] pre-compile sh=%u err=0x%x\n", sh, e0);
+
     RP(glCompileShader, F_ui)(sh);
     char* t = sh_tr_get_dup(sh);
     if (!t) {
@@ -616,19 +642,28 @@ GLC void glCompileShader(unsigned sh) {
             RP(glGetShaderInfoLog, F_gsil)(sh, sizeof buf, &n, buf);
             fprintf(stderr, "[glsl-err] shader %u: %s\n", sh, buf);
         }
+        unsigned e1 = RP(glGetError, unsigned (*)(void))();
+        if (e1 && gl_emul_debug_enabled()) fprintf(stderr, "[gl-err] post-compile sh=%u err=0x%x\n", sh, e1);
         return;                                           /* not a shader translated by us */
     }
     int ok = 0;
     RP(glGetShaderiv, F_gsiv)(sh, 0x8B81, &ok);          /* COMPILE_STATUS */
-    if (ok) { free(t); return; }
+    if (ok) {
+        free(t);
+        unsigned e1 = RP(glGetError, unsigned (*)(void))();
+        if (e1 && gl_emul_debug_enabled()) fprintf(stderr, "[gl-err] post-compile sh=%u err=0x%x\n", sh, e1);
+        return;
+    }
 
     char* cur = t;
     int fixed = 0;
+    int deferred = 0;
     if (!getenv("GLX_NO_LITFIX")) {
-        for (int it = 0; it < 32 && !fixed; it++) {
+        for (int it = 0; it < 32 && !fixed && !deferred; it++) {
             char log[4096];
             log[0] = 0;
             RP(glGetShaderInfoLog, F_gsil)(sh, (int)sizeof log, NULL, log);
+            if (strstr(log, "not defined") || strstr(log, "Missing main")) { deferred = 1; break; }
             char* nw = gl_promote_errors(cur, log);
             if (!nw) break;
             if (cur != t) free(cur);
@@ -636,14 +671,30 @@ GLC void glCompileShader(unsigned sh) {
             const char* src = cur;
             RP(glShaderSource, F_shsrc)(sh, 1, &src, NULL);
             RP(glCompileShader, F_ui)(sh);
-RP(glGetShaderiv, F_gsiv)(sh, 0x8B81, &ok);
-if (getenv("GLX_LITFIX_DEBUG")) {
-    char l2[2048]; l2[0] = 0;
-    RP(glGetShaderInfoLog, F_gsil)(sh, sizeof l2, NULL, l2);
-    fprintf(stderr, "[litfix] iter %d ok=%d log: %.400s\n", it, ok, l2);
-}
-if (ok) fixed = 1;
+            RP(glGetShaderiv, F_gsiv)(sh, 0x8B81, &ok);
+            if (!ok) {
+                char l3[512]; l3[0] = 0;
+                RP(glGetShaderInfoLog, F_gsil)(sh, sizeof l3, NULL, l3);
+                if (strstr(l3, "Missing main") || strstr(l3, "not defined")) deferred = 1;
+            }
+            if (getenv("GLX_LITFIX_DEBUG")) {
+                char l2[2048]; l2[0] = 0;
+                RP(glGetShaderInfoLog, F_gsil)(sh, sizeof l2, NULL, l2);
+                fprintf(stderr, "[litfix] iter %d ok=%d log: %.400s\n", it, ok, l2);
+            }
+            if (ok) fixed = 1;
         }
+    }
+    if (deferred) {
+        if (cur != t) free(t);
+        sh_tr_store(sh, cur);                       /* keep source (litfix-patched) */
+        if (sh < sizeof df_flag) df_flag[sh] = 1;
+        const char* dm = "#version 320 es\nvoid main(){}\n";   /* dummy: COMPILE_STATUS = true */
+        RP(glShaderSource, F_shsrc)(sh, 1, &dm, NULL);
+        RP(glCompileShader, F_ui)(sh);
+        unsigned e1 = RP(glGetError, unsigned (*)(void))();
+        if (e1 && gl_emul_debug_enabled()) fprintf(stderr, "[gl-err] post-compile sh=%u err=0x%x\n", sh, e1);
+        return;
     }
     if (fixed) {
         fprintf(stderr, "[glsl] shader %u: promoted int->float literals/macros on error lines (GLSL ES does not convert implicitly)\n", sh);
@@ -660,4 +711,119 @@ if (ok) fixed = 1;
         lf_dump_lines(t, buf);
         free(t);
     }
+
+    unsigned e1 = RP(glGetError, unsigned (*)(void))();
+    if (e1 && gl_emul_debug_enabled()) fprintf(stderr, "[gl-err] post-compile sh=%u err=0x%x\n", sh, e1);
+}
+
+
+typedef void (*DF_gas)(unsigned, int, int*, unsigned*);
+typedef void (*DF_uu)(unsigned, unsigned);
+
+static int df_dup(const char* s, size_t l, const char* base) {
+    size_t e = l;
+    for (size_t i = 0; i < l; i++) if (s[i] == '(') { e = i; break; }
+    while (e > 0 && !lf_idch(s[e - 1])) e--;
+    size_t b = e;
+    while (b > 0 && lf_idch(s[b - 1])) b--;
+    if (b == e || e - b >= 64) return 0;
+    char nm[64]; memcpy(nm, s + b, e - b); nm[e - b] = 0;
+    return gl_word(base, strlen(base), nm);
+}
+
+/* append definitions from s; skip directives and declarations already present in base */
+static void df_append(gl_sb* o, const char* s, const char* base) {
+    size_t n = strlen(s), st = 0; int depth = 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (depth == 0 && st == i) {
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { st = i + 1; continue; }
+            if (c == '#') { while (i < n && s[i] != '\n') i++; st = i + 1; continue; }
+        }
+        if (c == '{') depth++;
+        else if (c == '}' && depth > 0 && --depth == 0) {
+            sb_put(o, s + st, i + 1 - st); sb_put(o, "\n", 1); st = i + 1;
+        } else if (c == ';' && depth == 0) {
+            if (!df_dup(s + st, i - st, base)) { sb_put(o, s + st, i + 1 - st); sb_put(o, "\n", 1); }
+            st = i + 1;
+        }
+    }
+}
+
+GLC void glDetachShader(unsigned prog, unsigned sh);
+
+static void df_prepare(unsigned p) {
+    unsigned sh[16]; int cnt = 0;
+    RP(glGetAttachedShaders, DF_gas)(p, 16, &cnt, sh);
+    for (int t = 0; t < 2; t++) {
+        unsigned want = t ? 0x8B31 : 0x8B30, grp[16]; int ng = 0;
+        for (int i = 0; i < cnt; i++) {
+            int ty = 0;
+            if (sh[i] >= sizeof df_flag || !df_flag[sh[i]]) continue;
+            RP(glGetShaderiv, F_gsiv)(sh[i], 0x8B4F, &ty);
+            if ((unsigned)ty == want && ng < 16) grp[ng++] = sh[i];
+        }
+        if (!ng) continue;
+        char* base = sh_tr_get_dup(grp[0]);
+        if (!base) continue;
+        gl_sb m = { 0 };
+        sb_put(&m, base, strlen(base));
+        for (int k = 1; k < ng; k++) {
+            char* o = sh_tr_get_dup(grp[k]);
+            if (o) { sb_put(&m, "\n", 1); df_append(&m, o, base); free(o); }
+        }
+        free(base);
+        for (int k = 0; k < ng; k++) df_flag[grp[k]] = 0;
+        const char* src = m.p;
+        RP(glShaderSource, F_shsrc)(grp[0], 1, &src, NULL);
+        sh_tr_store(grp[0], strdup(m.p));
+        for (int k = 1; k < ng; k++) RP(glDetachShader, DF_uu)(p, grp[k]);
+        if (getenv("GLX_LITFIX_DEBUG"))
+            fprintf(stderr, "[defer] prog %u: merged %d shaders into %u\n", p, ng, grp[0]);
+        glCompileShader(grp[0]);
+        free(m.p);
+    }
+}
+
+  /* "vec2 x = textureSize(...)" -> "vec2 x = vec2(textureSize(...))" (ES has no implicit ivec -> vec) */
+static char* ts_wrap(char* s) {
+    static const char* const vt[] = { "vec2", "vec3" };
+    size_t n = strlen(s);
+    gl_sb o = { 0 };
+    size_t i = 0;
+    while (i < n) {
+        int hit = 0;
+        for (int t = 0; t < 2 && !hit; t++) {
+            size_t vl = 4;
+            if (i + vl > n || memcmp(s + i, vt[t], vl) || (i && gl_idch(s[i - 1]))) continue;
+            size_t j = i + vl;
+            if (j < n && gl_idch(s[j])) continue;
+            while (j < n && s1d_ws(s[j])) j++;
+            size_t k = j;
+            while (k < n && gl_idch(s[k])) k++;
+            if (k == j) continue;
+            while (k < n && s1d_ws(s[k])) k++;
+            if (k >= n || s[k] != '=' || s[k + 1] == '=') continue;
+            k++;
+            while (k < n && s1d_ws(s[k])) k++;
+            if (k + 11 > n || memcmp(s + k, "textureSize", 11) || (k + 11 < n && gl_idch(s[k + 11]))) continue;
+            size_t p = k + 11;
+            while (p < n && s1d_ws(s[p])) p++;
+            if (p >= n || s[p] != '(') continue;
+            int d = 0; size_t e = p;
+            for (; e < n; e++) {
+                if (s[e] == '(') d++;
+                else if (s[e] == ')' && --d == 0) { e++; break; }
+            }
+            if (d) continue;
+            sb_put(&o, s + i, k - i);
+            sb_put(&o, vt[t], 4);
+            sb_put(&o, "(", 1);
+            sb_put(&o, s + k, e - k);
+            sb_put(&o, ")", 1);
+            i = e; hit = 1;
+        }
+        if (!hit) { sb_put(&o, s + i, 1); i++; }
+    }
+    return o.p ? o.p : s;
 }
