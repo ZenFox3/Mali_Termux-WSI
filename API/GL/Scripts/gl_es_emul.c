@@ -1214,7 +1214,7 @@ static char* glsl_to_es(const char* src) {
             gl_rep_word(body, bn, "texture1D", "u1d_tex_1");
             leg1d = 1;
         }
-    } 
+    }
     else {
         gl_blank_word(body, bn, "noperspective");
         gl_rep_word(body, bn, "texture2D",     "texture  ");
@@ -1241,7 +1241,7 @@ static char* glsl_to_es(const char* src) {
             }
         }
         has1d = s1d_apply(body, bn);
-        
+
         /* filter TEXTURE_RECT activation */
         int rect_active = !strstr(start, "WR_FEATURE_TEXTURE_RECT") ||
                           strstr(start, "#define WR_FEATURE_TEXTURE_RECT");
@@ -1265,11 +1265,14 @@ static char* glsl_to_es(const char* src) {
         has_bi = gl_word(body, bn, "gl_BaseInstanceARB");
         has_bv = gl_word(body, bn, "gl_BaseVertexARB");
         has_di = gl_word(body, bn, "gl_DrawIDARB");
-      
+
         if (has_bi) gl_rep_word(body, bn, "gl_BaseInstanceARB", "xl_BaseInstance   ");
         if (has_bv) gl_rep_word(body, bn, "gl_BaseVertexARB",   "xl_BaseVertex  ");
         if (has_di) gl_rep_word(body, bn, "gl_DrawIDARB",       "xl_DrawID   ");
-        has_fc = gl_word(body, bn, "gl_FragColor") && !gl_word(body, bn, "gl_FragData");
+        body[bn] = 0;       /* ensure null termination before strstr checks */
+        has_fc = gl_word(body, bn, "gl_FragColor") && !gl_word(body, bn, "gl_FragData")
+                 && !dsb
+                 && !strstr(body, "out vec4") && !strstr(body, "layout(location");
         if (has_fc) gl_rep_word(body, bn, "gl_FragColor", "xl_FragColor");  /* 12 letters = 12 letters */
     }
 
@@ -1279,7 +1282,7 @@ static char* glsl_to_es(const char* src) {
         on += (size_t)sprintf(out + on, "#extension GL_OES_standard_derivatives : enable\n");
     }
     if (dsb) {
-        on += (size_t)sprintf(out + on, "#extension GL_ARM_shader_framebuffer_fetch : require\n");
+        on += (size_t)sprintf(out + on, "#extension GL_EXT_shader_framebuffer_fetch : require\n");
     }
     memcpy(out + on, hdr, hn); on += hn;
     if (legacy) {
@@ -1307,6 +1310,7 @@ static char* glsl_to_es(const char* src) {
         if (has_bv) on += (size_t)sprintf(out + on, "uniform int xl_BaseVertex;\n");
         if (has_di) on += (size_t)sprintf(out + on, "const int xl_DrawID = 0;\n");
         if (has_fc) on += (size_t)sprintf(out + on, "layout(location = 0) out vec4 xl_FragColor;\n");
+        if (dsb) on += (size_t)sprintf(out + on, "#define out inout\n");
         on += (size_t)sprintf(out + on, "#line 2\n");
     }
 
@@ -1371,6 +1375,7 @@ static char* glsl_to_es(const char* src) {
     free(hdr); free(body);
     return out;
 }
+
 
 #include "gl_litfix.c"
 #include "gl_ssbo.c"

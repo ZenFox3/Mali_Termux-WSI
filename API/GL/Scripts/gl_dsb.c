@@ -132,15 +132,19 @@ static size_t dsb_emit(char* o, const char* n0, const char* n1) {
     else if (tm == 3)
         n += (size_t)sprintf(o + n, "\nvoid main(){xl_m();%s=vec4(float(xl_beq.z!=0),float(xl_bfn.x==0x88F9),float(xl_bfn.y==0x88FA),1.);}\n", n0);
     else if (tm == 4)
-        n += (size_t)sprintf(o + n, "\nvoid main(){xl_m();%s=vec4(gl_LastFragColorARM.rgb,1.);}\n", n0);
+        /* GL_EXT_shader_framebuffer_fetch with #define out inout: reading n0 gives the current destination color */
+        n += (size_t)sprintf(o + n, "\nvoid main(){vec4 xl_d=%s;xl_m();%s=vec4(xl_d.rgb,1.);}\n", n0, n0);
     else if (tm == 5)
+        /* save destination color before xl_m() overwrites the inout target */
         n += (size_t)sprintf(o + n,
-            "\nvoid main(){xl_m();vec4 o=xl_blend(%s,%s,gl_LastFragColorARM);"
-            "o.a=max(o.a,max(o.r,max(o.g,o.b)));%s=o;}\n", n0, n1, n0);
+            "\nvoid main(){vec4 xl_d=%s;xl_m();vec4 o=xl_blend(%s,%s,xl_d);"
+            "o.a=max(o.a,max(o.r,max(o.g,o.b)));%s=o;}\n", n0, n0, n1, n0);
     else
-        n += (size_t)sprintf(o + n, "\nvoid main(){xl_m();%s=xl_blend(%s,%s,gl_LastFragColorARM);}\n", n0, n0, n1);
+        n += (size_t)sprintf(o + n,
+            "\nvoid main(){vec4 xl_d=%s;xl_m();%s=xl_blend(%s,%s,xl_d);}\n", n0, n0, n0, n1);
     return n;
 }
+
 /* ---------------------------------------------------------------- 2) State Side */
 
 #define DSB_MAX (1u << 16)
