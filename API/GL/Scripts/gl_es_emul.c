@@ -137,7 +137,8 @@ static const char* const emu_arb3[] = {
     "GL_EXT_memory_object", "GL_EXT_memory_object_fd",
     "GL_ARB_shader_objects", "GL_ARB_vertex_shader", "GL_ARB_fragment_shader", "GL_ARB_shading_language_100",
     "GL_EXT_semaphore", "GL_EXT_semaphore_fd", "GL_ARB_explicit_uniform_location",
-    /* from here: last 30, only on 4.3+ (see EMU_N3) */
+      "GL_ARB_robustness",
+    /* from here: last 29, only on 4.3+ (see EMU_N3) */
     "GL_ARB_compute_shader", "GL_ARB_shader_storage_buffer_object", "GL_ARB_shader_image_load_store",
     "GL_ARB_shader_atomic_counters", "GL_ARB_program_interface_query",
     "GL_ARB_vertex_attrib_binding", "GL_ARB_framebuffer_no_attachments", "GL_ARB_texture_storage_multisample",
@@ -1087,6 +1088,27 @@ static char* cd_inject(char* s, const char* pre, const char* post) {
     return s;
 }
 
+
+/* 1 if the shader already declares a vec4 fragment output: "out vec4 x;", "layout(...) out highp vec4 x;" */
+static int gl_has_vec4_out(const char* b, size_t n) {
+    static const char* const pq[] = { "highp", "mediump", "lowp" };
+    for (size_t i = 0; i + 3 <= n; i++) {
+        if (memcmp(b + i, "out", 3) || (i && gl_idch(b[i - 1])) || (i + 3 < n && gl_idch(b[i + 3]))) continue;
+        size_t j = i + 3;
+        while (j < n && s1d_ws(b[j])) j++;
+        for (int q = 0; q < 3; q++) {
+            size_t l = strlen(pq[q]);
+            if (j + l <= n && !memcmp(b + j, pq[q], l) && (j + l == n || !gl_idch(b[j + l]))) {
+                j += l;
+                while (j < n && s1d_ws(b[j])) j++;
+                break;
+            }
+        }
+        if (j + 4 <= n && !memcmp(b + j, "vec4", 4) && (j + 4 == n || !gl_idch(b[j + 4]))) return 1;
+    }
+    return 0;
+}
+  
 static void dl_shader(unsigned, const char*);
 static void dl_attach(unsigned, unsigned);
 static void dl_install(void);
@@ -1271,8 +1293,8 @@ static char* glsl_to_es(const char* src) {
         if (has_di) gl_rep_word(body, bn, "gl_DrawIDARB",       "xl_DrawID   ");
         body[bn] = 0;       /* ensure null termination before strstr checks */
         has_fc = gl_word(body, bn, "gl_FragColor") && !gl_word(body, bn, "gl_FragData")
-                 && !dsb
-                 && !strstr(body, "out vec4") && !strstr(body, "layout(location");
+         && !dsb
+         && !gl_has_vec4_out(body, bn);
         if (has_fc) gl_rep_word(body, bn, "gl_FragColor", "xl_FragColor");  /* 12 letters = 12 letters */
     }
 
@@ -2486,6 +2508,40 @@ GLC void glGetInfoLogARB(unsigned obj, int max, int* len, char* log) {
 
 GLC void glGetAttachedObjectsARB(unsigned c, int max, int* count, unsigned* o) {
     RP(glGetAttachedShaders, Q_att)(c, max, count, o);
+}
+
+/* ===== R) GL_ARB_robustness over KHR_robustness (core in ES 3.2) ===== */
+typedef unsigned (*R_grs)(void);
+typedef void (*R_rnp)(int, int, int, int, unsigned, unsigned, int, void*);
+typedef void (*R_gnu)(unsigned, int, int, void*);
+
+GLC unsigned glGetGraphicsResetStatusARB(void) {
+    return RP(glGetGraphicsResetStatus, R_grs)();
+}
+
+GLC void glReadnPixelsARB(int x, int y, int w, int h, unsigned fmt, unsigned type,
+                          int bufSize, void* data) {
+    RP(glReadnPixels, R_rnp)(x, y, w, h, fmt, type, bufSize, data);
+}
+
+GLC void glGetnUniformfvARB(unsigned prog, int loc, int bufSize, float* p) {
+    RP(glGetnUniformfv, R_gnu)(prog, loc, bufSize, p);
+}
+GLC void glGetnUniformivARB(unsigned prog, int loc, int bufSize, int* p) {
+    RP(glGetnUniformiv, R_gnu)(prog, loc, bufSize, p);
+}
+GLC void glGetnUniformuivARB(unsigned prog, int loc, int bufSize, unsigned* p) {
+    RP(glGetnUniformuiv, R_gnu)(prog, loc, bufSize, p);
+}
+
+GLC void glGetnUniformdvARB(unsigned prog, int loc, int bufSize, double* p) {
+    glGetnUniformdv(prog, loc, bufSize, p);
+}
+GLC void glGetnTexImageARB(unsigned t, int lv, unsigned fmt, unsigned type, int bufSize, void* px) {
+    glGetnTexImage(t, lv, fmt, type, bufSize, px);
+}
+GLC void glGetnCompressedTexImageARB(unsigned t, int lv, int bufSize, void* img) {
+    glGetnCompressedTexImage(t, lv, bufSize, img);
 }
       
 #include "gl_extmem.c"

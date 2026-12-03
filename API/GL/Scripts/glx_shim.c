@@ -104,9 +104,11 @@
 #define glNormalPointer   glx_ovr_glNormalPointer
 #define glShaderBinary glx_ovr_glShaderBinary
 #define glBindBuffer glx_ovr_glBindBuffer
+#define glBindFramebuffer glx_ovr_glBindFramebuffer
 
 #include "libGLESv2_shim.c"
 
+#undef glBindFramebuffer
 #undef glBindBuffer
 #undef glShaderBinary
 #undef glVertexPointer
@@ -216,7 +218,8 @@ extern unsigned eglDestroyImageKHR(void*, void*);
 
 typedef unsigned long glx_xid;
 typedef struct { void* ectx; void* cfg; int ver; int want4; int want_ver; int es_native;
-                 int profile_mask; int flags; int from_egl; } glx_ctx;
+                 int profile_mask; int flags; int from_egl;
+                 int robust; int reset; } glx_ctx;   /* reset: 0 = NO_RESET, 0x31BF = LOSE_CONTEXT */
 typedef struct { void* visual; unsigned long visualid; int screen, depth, cls;
                  unsigned long red_mask, green_mask, blue_mask;
                  int colormap_size, bits_per_rgb; } glx_xvi;      /* = XVisualInfo */
@@ -255,7 +258,7 @@ static void* glx_vmap_get(unsigned long vid) {
 
 static struct { glx_xid id; void* surf; int is_pix, w, h; unsigned gc; int depth; } glx_surfs[64];
 static glx_xid glx_next_pb = 0x7e000000UL;
-static __thread struct { glx_ctx* ctx; glx_xid draw, read; void* dpy; int is_pix; } T_glx;
+static __thread struct { glx_ctx* ctx; glx_xid draw, read; void* dpy; int is_pix; void* rt; } T_glx;
 static int glx_fbattr(void* ed, void* cfg, int attr, int* v);
 static int glx_tfp_enabled(void);
 
@@ -705,14 +708,26 @@ static glx_xid glx_pixmap_create(void* dpy, void* cfg, glx_xid pix) {
         return 0;
     }
     xcb_get_geometry_reply_t* g = xcb_get_geometry_reply(c, xcb_get_geometry(c, (xcb_drawable_t)pix), NULL);
-    if (!g) { 
+    if (!g) {
         if (glx_debug_enabled()) {
-            fprintf(stderr, "[glx] glXCreatePixmap: xcb_get_geometry failed for 0x%lx (invalid pixmap?)\n", (unsigned long)pix); 
+            fprintf(stderr, "[glx] glXCreatePixmap: xcb_get_geometry failed for 0x%lx (invalid pixmap?)\n", (unsigned long)pix);
         }
-        return 0; 
+        return 0;
     }
     int w = g->width, h = g->height, pd = g->depth;
     free(g);
+
+    if (glx_debug_enabled() && glx_tfp_ahb_wanted() && glx_tfp_ready()) {
+        void* ab = glx_tfp_export(dpy, pix);
+        if (ab) {
+            AHBDesc d = {0}; ahb_desc(ab, &d);
+            fprintf(stderr, "[glx] pixmap AHB %ux%u fmt=%u usage=0x%llx color_out=%d\n",
+                    d.width, d.height, d.format, (unsigned long long)d.usage,
+                    (d.usage & 0x200) != 0);
+            ahb_release(ab);
+        }
+    }
+
     if (!cfg) cfg = glx_last_cfg ? glx_last_cfg : glx_default_cfg(ed);
     const int ea[] = { 0x3057, w, 0x3056, h, 0x3038 };
     void* s = eglCreatePbufferSurface(ed, cfg, ea);
@@ -747,6 +762,120 @@ static glx_xid glx_pixmap_create(void* dpy, void* cfg, glx_xid pix) {
     pthread_mutex_unlock(&glx_mu);
     return pix;
 }
+
+typedef struct { glx_xid id; int tried, ok, w, h;
+                 void *ahb, *img; unsigned dst_tex, dst_fbo, app_tex, app_fbo, rbo; } glx_rt;
+static glx_rt glx_rts[64];
+
+/* GL functions fetched directly from the Mali driver (via eglGetProcAddress; the GLX context is not "GL mapped") */
+static struct {
+    int ok;
+    void (*genTex)(int, unsigned*);
+    void (*genFbo)(int, unsigned*);
+    void (*genRbo)(int, unsigned*);
+    void (*bindFbo)(unsigned, unsigned);
+    void (*bindRbo)(unsigned, unsigned);
+    void (*fbTex2D)(unsigned, unsigned, unsigned, unsigned, int);
+    void (*fbRbo)(unsigned, unsigned, unsigned, unsigned);
+    void (*rboStorage)(unsigned, unsigned, int, int);
+    unsigned (*fbStatus)(unsigned);
+    void (*blit)(int, int, int, int, int, int, int, int, unsigned, unsigned);
+} RT;
+
+static int glx_rt_load(void) {
+    if (RT.ok) return RT.ok > 0;
+#define LD(f, n) do { *(void**)&RT.f = eglGetProcAddress(n); if (!RT.f) miss++; } while (0)
+    int miss = 0;
+    LD(genTex, "glGenTextures");       LD(genFbo, "glGenFramebuffers");
+    LD(genRbo, "glGenRenderbuffers");  LD(bindFbo, "glBindFramebuffer");
+    LD(bindRbo, "glBindRenderbuffer"); LD(fbTex2D, "glFramebufferTexture2D");
+    LD(fbRbo, "glFramebufferRenderbuffer"); LD(rboStorage, "glRenderbufferStorage");
+    LD(fbStatus, "glCheckFramebufferStatus"); LD(blit, "glBlitFramebuffer");
+#undef LD
+    RT.ok = miss ? -1 : 1;
+    if (miss && glx_debug_enabled()) fprintf(stderr, "[glx] direct AHB path: %d GL functions missing\n", miss);
+    return RT.ok > 0;
+}
+
+/* Redirect framebuffer 0 -> app FBO while a pixmap is current */
+GLC void glBindFramebuffer(unsigned t, unsigned fb) {
+    if (!glx_rt_load()) return;
+    glx_rt* r = (glx_rt*)T_glx.rt;
+    if (!fb && r) fb = r->app_fbo;
+    RT.bindFbo(t, fb);
+}
+
+static glx_rt* glx_rt_get(glx_xid id, int w, int h, int depth) {
+    glx_rt* r = NULL;
+    for (int i = 0; i < 64; i++) if (glx_rts[i].id == id) { r = &glx_rts[i]; break; }
+    if (!r) for (int i = 0; i < 64; i++) if (!glx_rts[i].id) { r = &glx_rts[i]; r->id = id; break; }
+    if (!r) return NULL;
+    if (r->tried) return r->ok ? r : NULL;
+    r->tried = 1;
+    if (!T_glx.ctx || T_glx.ctx->ver < 3 || depth != 32) return NULL;
+    if (!glx_tfp_ahb_wanted() || !glx_tfp_ready() || !glx_rt_load()) return NULL;
+
+    r->ahb = glx_tfp_export(T_glx.dpy, id);
+    if (!r->ahb) return NULL;
+    AHBDesc d = {0}; ahb_desc(r->ahb, &d);
+    if ((int)d.width != w || (int)d.height != h || d.format != 5 || !(d.usage & 0x200)) goto fail;
+
+    void* cb = glx_native_client_buffer(r->ahb);
+    static const int at[] = { 0x30D2, 1, 0x3038 };
+    r->img = cb ? eglCreateImageKHR(glx_edpy, NULL, 0x3140, cb, at) : NULL;
+    if (!r->img) goto fail;
+
+    int old_tex = 0, old_fb = 0;
+    glGetIntegerv(0x8069, &old_tex);
+    glGetIntegerv(0x8CA6, &old_fb);
+
+    RT.genTex(1, &r->dst_tex);
+    glBindTexture(0x0DE1, r->dst_tex);
+    glx_image_target(0x0DE1, r->img);
+    RT.genFbo(1, &r->dst_fbo);
+    RT.bindFbo(0x8D40, r->dst_fbo);
+    RT.fbTex2D(0x8D40, 0x8CE0, 0x0DE1, r->dst_tex, 0);
+    int ok = RT.fbStatus(0x8D40) == 0x8CD5;
+
+    RT.genTex(1, &r->app_tex);
+    glBindTexture(0x0DE1, r->app_tex);
+    glTexImage2D(0x0DE1, 0, 0x8058, w, h, 0, 0x1908, 0x1401, NULL);
+    RT.genRbo(1, &r->rbo);
+    RT.bindRbo(0x8D41, r->rbo);
+    RT.rboStorage(0x8D41, 0x88F0, w, h);
+    RT.genFbo(1, &r->app_fbo);
+    RT.bindFbo(0x8D40, r->app_fbo);
+    RT.fbTex2D(0x8D40, 0x8CE0, 0x0DE1, r->app_tex, 0);
+    RT.fbRbo(0x8D40, 0x821A, 0x8D41, r->rbo);
+    ok = ok && RT.fbStatus(0x8D40) == 0x8CD5;
+
+    RT.bindFbo(0x8D40, old_fb);
+    glBindTexture(0x0DE1, old_tex);
+    if (!ok) goto fail;
+    r->w = w; r->h = h; r->ok = 1;
+    return r;
+fail:
+    if (glx_debug_enabled()) fprintf(stderr, "[glx] pixmap 0x%lx: direct AHB path unavailable, CPU readback\n", (unsigned long)id);
+    if (r->img) eglDestroyImageKHR(glx_edpy, r->img);
+    if (r->ahb) ahb_release(r->ahb);
+    r->img = r->ahb = NULL;
+    return NULL;
+}
+
+static void glx_rt_present(glx_rt* r) {
+    int rd = 0, dr = 0, sc = glIsEnabled(0x0C11);
+    glGetIntegerv(0x8CAA, &rd);
+    glGetIntegerv(0x8CA6, &dr);
+    if (sc) glDisable(0x0C11);
+    RT.bindFbo(0x8CA8, r->app_fbo);
+    RT.bindFbo(0x8CA9, r->dst_fbo);
+    RT.blit(0, 0, r->w, r->h, 0, r->h, r->w, 0, 0x4000, 0x2600);
+    RT.bindFbo(0x8CA8, rd);
+    RT.bindFbo(0x8CA9, dr);
+    if (sc) glEnable(0x0C11);
+    ((F_v)p_glFinish)();
+}
+
 
 /* Copies current pbuffer contents into X pixmap (requires current context on this thread) */
 static void glx_pixmap_sync_current(void) {
@@ -847,20 +976,41 @@ static int glx_es_version(int major, int profile, int have_attribs) {
     return v;
 }
 
-static void* glx_make_ctx(void* xdpy, void* cfg, void* share, int ver) {
+static void* glx_make_ctx_ex(void* xdpy, void* cfg, void* share, int ver, int robust, int reset) {
     void* ed = glx_display(xdpy);
     if (!ed) return NULL;
     if (!cfg) cfg = glx_default_cfg(ed);
     if (!cfg) return NULL;
-    const int at[] = { 0x3098, ver, 0x3038 };
     glx_ctx* sh = (glx_ctx*)share;
+    if (sh && sh->reset != reset) {                      /* spec: BadMatch */
+        if (glx_debug_enabled())
+            fprintf(stderr, "[glx] share_context has a different reset notification strategy\n");
+        return NULL;
+    }
+    int at[9], n = 0;
+    at[n++] = 0x3098; at[n++] = ver;
+    if (robust) { at[n++] = 0x30BF; at[n++] = 1; }       /* EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT */
+    if (reset)  { at[n++] = 0x3138; at[n++] = reset; }   /* EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_EXT */
+    at[n] = 0x3038;
     void* ec = eglCreateContext(ed, cfg, sh ? sh->ectx : NULL, at);
+    if (!ec && (robust || reset)) {                      /* driver refuses robustness: continue without it */
+        if (glx_debug_enabled())
+            fprintf(stderr, "[glx] robust context refused (EGL 0x%x), retrying without\n", eglGetError());
+        robust = reset = 0;
+        const int at2[] = { 0x3098, ver, 0x3038 };
+        ec = eglCreateContext(ed, cfg, sh ? sh->ectx : NULL, at2);
+    }
     if (!ec) return NULL;
     glx_ctx* c = calloc(1, sizeof *c);
-    c->profile_mask = 2;   /* legacy = compat; CreateContextAttribsARB îl suprascrie */
+    c->profile_mask = 2;
     c->ectx = ec; c->cfg = cfg; c->ver = ver;
-    c->es_native = ae_is_es();                           /* native ES app (imports ES-only functions) */
+    c->robust = robust; c->reset = reset;
+    c->es_native = ae_is_es();
     return c;
+}
+
+static void* glx_make_ctx(void* xdpy, void* cfg, void* share, int ver) {
+    return glx_make_ctx_ex(xdpy, cfg, share, ver, 0, 0);
 }
 
 /* ================= GLX API ================= */
@@ -890,14 +1040,17 @@ GLX_EXPORT void* glXCreateNewContext(void* dpy, void* cfg, int render_type, void
 
 GLX_EXPORT void* glXCreateContextAttribsARB(void* dpy, void* cfg, void* share, int direct, const int* at) {
     (void)direct;
-    int major = 0, minor = 0, profile = 0, flags = 0;
+    int major = 0, minor = 0, profile = 0, flags = 0, strat = 0;
     for (; at && *at; at += 2) {
         if (at[0] == 0x2091) major = at[1];              /* CONTEXT_MAJOR_VERSION_ARB */
         else if (at[0] == 0x2092) minor = at[1];         /* CONTEXT_MINOR_VERSION_ARB */
         else if (at[0] == 0x9126) profile = at[1];       /* CONTEXT_PROFILE_MASK_ARB */
-        else if (at[0] == 0x2094) flags = at[1];
+        else if (at[0] == 0x2094) flags = at[1];         /* CONTEXT_FLAGS_ARB */
+        else if (at[0] == 0x8256)                        /* CONTEXT_RESET_NOTIFICATION_STRATEGY_ARB */
+            strat = (at[1] == 0x8252) ? 0x31BF : 0;      /* LOSE_CONTEXT_ON_RESET_ARB -> EGL_LOSE_CONTEXT_ON_RESET; NO_RESET_NOTIFICATION_ARB -> 0 */
     }
-    glx_ctx* gc = glx_make_ctx(dpy, cfg, share, glx_es_version(major, profile, 1));
+    glx_ctx* gc = glx_make_ctx_ex(dpy, cfg, share, glx_es_version(major, profile, 1),
+                                  (flags & 0x4) != 0, strat);
     if (gc && (profile & 0x4)) gc->es_native = 1;       /* explicit ES profile requested */
     if (gc) {
         gc->want4 = (major >= 4) && !gc->es_native;
@@ -947,11 +1100,27 @@ GLX_EXPORT int glXMakeContextCurrent(void* dpy, glx_xid draw, glx_xid read, void
     }
     T_glx.ctx = c; T_glx.draw = draw; T_glx.read = read ? read : draw; T_glx.dpy = dpy;
     T_glx.is_pix = glx_is_pixmap(draw);
-  pthread_once(&glx_renderbuffer_once, glx_install_renderbuffer_formats);
+    T_glx.rt = NULL;
+    if (T_glx.is_pix) {
+        int w = 0, h = 0, dp = 24;
+        pthread_mutex_lock(&glx_mu);
+        for (int i = 0; i < 64; i++) {
+            if (glx_surfs[i].id == draw) {
+                w = glx_surfs[i].w;
+                h = glx_surfs[i].h;
+                dp = glx_surfs[i].depth;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&glx_mu);
+        glx_rt* r = glx_rt_get(draw, w, h, dp);
+        T_glx.rt = r;
+        if (r) RT.bindFbo(0x8D40, r->app_fbo);
+    }
+    pthread_once(&glx_renderbuffer_once, glx_install_renderbuffer_formats);
     gl_crash_install();
     return 1;
 }
-
 
 GLX_EXPORT int glXMakeCurrent(void* dpy, glx_xid draw, void* ctx) {
     return glXMakeContextCurrent(dpy, draw, draw, ctx);
@@ -990,7 +1159,7 @@ GLX_EXPORT int glXQueryVersion(void* dpy, int* maj, int* min) {
 #define GLX_EXTS "GLX_ARB_get_proc_address GLX_ARB_create_context GLX_ARB_create_context_profile " \
     "GLX_EXT_create_context_es_profile GLX_EXT_create_context_es2_profile GLX_EXT_swap_control " \
     "GLX_SGI_swap_control GLX_MESA_swap_control GLX_EXT_visual_info GLX_ARB_multisample GLX_EXT_texture_from_pixmap " \
-    "GLX_MESA_query_renderer GLX_EXT_buffer_age"
+    "GLX_MESA_query_renderer GLX_EXT_buffer_age GLX_ARB_create_context_robustness GLX_SGI_video_sync"
 
 static const char* glx_extensions(void) {
     return glx_tfp_enabled() ? GLX_EXTS " GLX_EXT_texture_from_pixmap" : GLX_EXTS;
@@ -1323,6 +1492,79 @@ GLX_EXPORT const char* glXGetDriverConfig(const char* driverName) {
     return cfg ? cfg : glx_driinfo;              /* fallback: empty valid XML */
 }
 
+/* ---------- GLX_SGI_video_sync (emulated: frame counter over CLOCK_MONOTONIC) ---------- */
+#include <time.h>
+#define GLX_BAD_CONTEXT_ 5
+#define GLX_BAD_VALUE_   6
+
+static struct timespec glx_vs_t0;
+static pthread_once_t  glx_vs_once = PTHREAD_ONCE_INIT;
+static double          glx_vs_hz_v = 60.0;
+
+static double glx_vs_x11_hz(void* xdpy) {
+    if (!xdpy) return 0;
+    void* hx = dlopen("libX11.so.6", RTLD_NOW);
+    void* hr = dlopen("libXrandr.so.2", RTLD_NOW);
+    if (!hx || !hr) return 0;
+    unsigned long (*root)(void*)           = (unsigned long (*)(void*))dlsym(hx, "XDefaultRootWindow");
+    void* (*getinfo)(void*, unsigned long) = (void* (*)(void*, unsigned long))dlsym(hr, "XRRGetScreenInfo");
+    short (*rate)(void*)                   = (short (*)(void*))dlsym(hr, "XRRConfigCurrentRate");
+    void (*freei)(void*)                   = (void (*)(void*))dlsym(hr, "XRRFreeScreenConfigInfo");
+    if (!root || !getinfo || !rate || !freei) return 0;
+    void* info = getinfo(xdpy, root(xdpy));
+    if (!info) return 0;
+    double hz = rate(info);
+    freei(info);
+    return hz;
+}
+
+static void glx_vs_init(void) {
+    const char* e = getenv("GLX_REFRESH_HZ");
+    double hz = e ? atof(e) : 0;                           /* 1. manual override */
+    if (!(hz >= 1 && hz <= 1000)) hz = glx_vs_x11_hz(T_glx.dpy ? T_glx.dpy : glx_xdpy); /* 2. X11 */
+    if (hz >= 1 && hz <= 1000) glx_vs_hz_v = hz;           /* 3. otherwise 60 remains */
+    if (glx_debug_enabled()) fprintf(stderr, "[glx] video_sync: %.2f Hz\n", glx_vs_hz_v);
+    clock_gettime(CLOCK_MONOTONIC, &glx_vs_t0);
+}
+
+static unsigned long long glx_vs_frames(void) {
+    struct timespec n;
+    clock_gettime(CLOCK_MONOTONIC, &n);
+    double s = (double)(n.tv_sec - glx_vs_t0.tv_sec) +
+               (double)(n.tv_nsec - glx_vs_t0.tv_nsec) * 1e-9;
+    return (unsigned long long)(s * glx_vs_hz_v);
+}
+
+GLX_EXPORT int glXGetVideoSyncSGI(unsigned* count) {
+    if (!T_glx.ctx) return GLX_BAD_CONTEXT_;
+    pthread_once(&glx_vs_once, glx_vs_init);
+    if (count) *count = (unsigned)glx_vs_frames();
+    return 0;
+}
+
+GLX_EXPORT int glXWaitVideoSyncSGI(int divisor, int remainder, unsigned* count) {
+    if (!T_glx.ctx) return GLX_BAD_CONTEXT_;
+    if (divisor <= 0 || remainder < 0) return GLX_BAD_VALUE_;
+    pthread_once(&glx_vs_once, glx_vs_init);
+
+    unsigned long long d = (unsigned long long)divisor;
+    unsigned long long r = (unsigned long long)remainder % d;  /* r>=d: avoid hanging forever */
+    unsigned long long c = glx_vs_frames();
+    unsigned long long t = c - (c % d) + r;
+    if (t <= c) t += d;                                        /* next frame satisfying C mod D = R */
+
+    double secs = (double)t / glx_vs_hz_v;
+    struct timespec ts = glx_vs_t0;
+    ts.tv_sec  += (time_t)secs;
+    ts.tv_nsec += (long)((secs - (double)(time_t)secs) * 1e9);
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {}
+
+    if (count) *count = (unsigned)t;
+    return 0;
+}
+
+
 /* ---------- glXGetProcAddress ---------- */
 GLX_EXPORT void* glXGetProcAddress(const unsigned char* name);
 #define GPA(n) { #n, (void*)n }
@@ -1350,6 +1592,7 @@ static void* glx_gpa(const char* name) {
         GPA(glXGetVisualFromFBConfig), GPA(glXCreateWindow), GPA(glXDestroyWindow),
         GPA(glXCreatePbuffer), GPA(glXDestroyPbuffer), GPA(glXCreateGLXPixmap),
       GPA(glXBindTexImageEXT), GPA(glXReleaseTexImageEXT),
+      GPA(glXGetVideoSyncSGI), GPA(glXWaitVideoSyncSGI),
         GPA(glXCreatePixmap), GPA(glXDestroyGLXPixmap), GPA(glXDestroyPixmap),
         GPA(glXQueryDrawable), GPA(glXQueryContext), GPA(glXSelectEvent), GPA(glXGetSelectedEvent),
         GPA(glXSwapIntervalEXT), GPA(glXSwapIntervalMESA), GPA(glXGetSwapIntervalMESA), GPA(glXSwapIntervalSGI), GPA(glXGetScreenDriver), GPA(glXGetDriverConfig),

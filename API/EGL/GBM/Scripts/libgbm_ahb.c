@@ -31,6 +31,33 @@ typedef void (*drm_unreg_fn)(AHardwareBuffer*);
 static drm_reg_fn drm_reg;
 static drm_unreg_fn drm_unreg;
 
+#include <pthread.h>
+
+#define BO_MAX 512
+static struct gbm_bo* g_bos[BO_MAX];
+static pthread_mutex_t g_bos_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int bo_reg(struct gbm_bo* bo) {
+    int ok = 0;
+    pthread_mutex_lock(&g_bos_mu);
+    for (int i = 0; i < BO_MAX; i++) if (!g_bos[i]) { g_bos[i] = bo; ok = 1; break; }
+    pthread_mutex_unlock(&g_bos_mu);
+    return ok;
+}
+static void bo_unreg(struct gbm_bo* bo) {
+    pthread_mutex_lock(&g_bos_mu);
+    for (int i = 0; i < BO_MAX; i++) if (g_bos[i] == bo) g_bos[i] = NULL;
+    pthread_mutex_unlock(&g_bos_mu);
+}
+static int bo_valid(const struct gbm_bo* bo) {
+    int r = 0;
+    if (!bo) return 0;
+    pthread_mutex_lock(&g_bos_mu);
+    for (int i = 0; i < BO_MAX; i++) if (g_bos[i] == bo) { r = 1; break; }
+    pthread_mutex_unlock(&g_bos_mu);
+    return r;
+}
+
 static void init_syms(void) {
     static int done;
     if (done) return;
@@ -108,6 +135,11 @@ static struct gbm_bo* bo_new(struct gbm_device* d, uint32_t w, uint32_t h,
 
     /* DRM-AHB: key = gbm_bo_get_handle().u32 (lower 32 bits of the anwb pointer) */
     if (drm_reg) drm_reg(bo->ahb, (uint32_t)(uintptr_t)bo->anwb);
+      if (!bo_reg(bo)) {                       /* register full */
+        if (drm_unreg) drm_unreg(bo->ahb);
+        AHardwareBuffer_release(bo->ahb);
+        free(bo); errno = ENOMEM; return NULL;
+    }
     return bo;
 }
 
@@ -145,6 +177,8 @@ void gbm_bo_destroy(struct gbm_bo* bo) {
     if (!bo) return;
     if (bo->ud_destroy) bo->ud_destroy(bo, bo->ud);
     if (drm_unreg) drm_unreg(bo->ahb);   /* DRM-AHB */
+    AHardwareBuffer_release(bo->ahb);
+      bo_unreg(bo);
     AHardwareBuffer_release(bo->ahb);
     free(bo);
 }
@@ -235,9 +269,9 @@ void gbm_bo_set_user_data(struct gbm_bo* b, void* d, void (*fn)(struct gbm_bo*, 
 }
 void* gbm_bo_get_user_data(struct gbm_bo* b) { return b->ud; }
 
-/* extra helpers for the EGL shim */
-AHardwareBuffer* gbm_bo_get_ahb(struct gbm_bo* b)  { return b->ahb; }
-void*            gbm_bo_get_anwb(struct gbm_bo* b) { return b->anwb; }
+/* extra helpers for the EGL shim (pointer validated against the bo registry) */
+AHardwareBuffer* gbm_bo_get_ahb(struct gbm_bo* b)  { return bo_valid(b) ? b->ahb : NULL; }
+void*            gbm_bo_get_anwb(struct gbm_bo* b) { return bo_valid(b) ? b->anwb : NULL; }
 
 /* ---------- surface: 3-BO pool ---------- */
 #define POOL 3

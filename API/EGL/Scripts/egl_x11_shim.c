@@ -2236,10 +2236,14 @@ EXPORT void* eglCreateImageKHR(void* d, void* c, unsigned t, void* b, const int*
         static const int pres[] = { 0x30D2, 1, 0x3038 };
         t = 0x3140; b = anwb; c = NULL; a = pres;
     }
-    if (t == 0x30B0 /* EGL_NATIVE_PIXMAP_KHR */ && gbm_load() == 0) {
+    if (t == 0x30B0) {                                   /* EGL_NATIVE_PIXMAP_KHR */
+    if (!b) { SET_ERR(E_BAD_NATIVE_PIXMAP); return NULL; }
+    if (gbm_load() == 0) {
         void* anwb = GB.anwb(b);
-        if (anwb) { t = 0x3140; b = anwb; c = NULL; }
+        if (!anwb) { SET_ERR(E_BAD_NATIVE_PIXMAP); return NULL; }
+        t = 0x3140; b = anwb; c = NULL;
     }
+}
     static void* (*f)(void*, void*, unsigned, void*, const int*);
     if (!f) *(void**)&f = rsym("eglCreateImageKHR");
     void* img = f ? f(d, c, t, b, a) : NULL;
