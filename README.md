@@ -261,7 +261,7 @@ Win32 surface into an XCB surface on the host and calls this library, so the
 XCB path above is used (zero-copy async by default). Tested with Hangover 11.16
 (FEX `libarm64ecfex.dll`) running `vkcubepp.exe`:
 
-  ULKAN_DEBUG=1 wine vkcube.exe
+  VULKAN_DEBUG=1 wine vkcube.exe
   starting FEX (Hangover 11.16) based libarm64ecfex.dll
   0154:fixme:process:NtSetInformationProcess (0xffffffffffffffff,0x000007d0,0x7d83a3cf48,0x00000004) stub
   0154:fixme:process:NtSetInformationProcess (0xffffffffffffffff,0x000007d1,0x7d83a3cf48,0x00000008) stub
@@ -356,9 +356,12 @@ SPIRV-Cross.
   `GL_PARAMETER_BUFFER`
 - `Scripts/gl_dt_bridge.cpp` – C++ bridge to `Include/gl_desktop_texture.h`:
   compute-shader decoding of BC1/BC2/BC3/BC6H/BC7 for compressed texture
-  uploads. Compiled separately and linked into `libGL.so.1`
+  uploads, and `dtb_astc_to_bc` (ASTC → BCn, experimental). Compiled
+  separately and linked into `libGL.so.1`
 - `Include/gl_desktop_texture.h` – single-header GPU encoder/decoder for
   BC1–BC7 (BC6H included); also usable standalone
+- `Include/gl_astc_desktop.h` – ASTC → BC1–BC7/BC6H on the GPU (experimental):
+  hardware ASTC decode, then the encoder from `gl_desktop_texture.h`
 - `Scripts/gl_es_alias.c`, `Include/gl_alias.h` – ARB/EXT/OES/KHR aliases, DSA wrappers
 - `Scripts/gl_desktop_ext.c` – `glPolygonMode`, multi-draw, BGRA uploads
 - `Scripts/gl_dsb.c` – dual-source blending via `GL_ARM_shader_framebuffer_fetch`
@@ -466,6 +469,15 @@ the reported version up to GL 4.6.
   through; `TEXTURE_1D` uses a height-1 2D texture.
 - **Queries:** `GL_VERSION`, extensions and many limits are spoofed;
   `GLX_MESA_query_renderer` is probed from the driver.
+- **ASTC:** `GL_COMPRESSED_*_ASTC_*` uploads are not touched by the shim; the
+  Mali driver decodes them natively. `gl_astc_desktop.h` is only for
+  converting ASTC blocks to BCn (cache, export, apps that accept only BC7):
+  the blocks are uploaded to a hardware ASTC texture, a compute shader samples
+  it with `texelFetch` into a temporary RGBA8 (RGBA16F for BC6H) image, and the
+  BCn encoder writes the result. sRGB ASTC is converted back to sRGB so the BCn
+  blocks hold the same encoded values. `dtb_astc_to_bc` saves and restores the
+  GL state it touches (program, texture unit 0, SSBO 0, image unit 0, pixel
+  unpack buffer).
 
 ### Limitations
 
@@ -556,6 +568,10 @@ the reported version up to GL 4.6.
   no-vsync freezes the UI, and check the real presented/dropped rates with
   `SHIM_STATS=1`. If the UI freezes, stop the application from a terminal
   (Ctrl+C or `kill`).
+- ASTC: the Mali driver supports ASTC LDR for all 14 2D footprints (RGBA and
+  SRGB8_ALPHA8), plus the OES 3D footprints. HDR ASTC support depends on the
+  GPU generation; check `GL_KHR_texture_compression_astc_hdr` in the extension
+  string at runtime.
 
 ## WGL
 
@@ -863,6 +879,7 @@ another driver path:
 - real implementations for the OpenGL 4.6 extensions that are only advertised
   today (see the OpenGL limitations)
 - and much more!
+- hook ASTC → BCn into the upload path (optional per-texture block cache)
 
 ## Notes from Arm engineers
 
