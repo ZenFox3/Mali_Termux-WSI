@@ -22,6 +22,18 @@ ARM Mali GPU, **without root** and **without Mesa/Zink**.
 | **OS** | Android 14 (stock, no root, locked bootloader) |
 | **Environment** | Termux (Bionic linker, no proot) |
 
+### Local device (Security)
+
+| Property | Value |
+| :--- | :--- |
+| **Verified boot state** | Green (AVB 1.2) |
+| **dm-verity** | Enforcing |
+| **Bootloader** | Locked |
+| **Root access** | None |
+
+The entire stack runs entirely in userspace on a stock, locked device. 
+No root, no custom kernel, no modifications to the system partition.
+
 ### Also tested on
 
 | GPU | Testers (Discord) |
