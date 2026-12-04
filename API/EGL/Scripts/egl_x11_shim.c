@@ -26,6 +26,7 @@
 #include <fcntl.h>
 #include <dlfcn.h>
 #include <sys/types.h>
+#include <sys/socket.h>
 #include "../Include/mali_native_fence.h"
 #include "wsi_wayland.h"
 #include "../Include/wl_server.h"
@@ -35,6 +36,7 @@
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
 #include <vulkan/vulkan.h>
+#include "shim_dl.h"
 
 #define EXPORT __attribute__((visibility("default")))
 #define SURF_MAGIC 0x58313153u
@@ -154,6 +156,7 @@ static void (*ahb_desc)(const void*, AHBDesc*);
 static const native_handle_t* (*ahb_handle)(const void*);
 static void (*ahb_release)(void*);
 static void (*ahb_acquire)(void*);
+static int (*ahb_send_handle)(const void*, int);
 static void* (*ahb_to_anwb)(void*);
 static int ahb_state;
 static void* ahb_lib;
@@ -169,29 +172,32 @@ static inline int shim_debug_enabled(void) {
 
 static int ahb_init(void) {
     if (ahb_state) return ahb_state > 0 ? 0 : -1;
-    void* h = dlopen("libnativewindow.so", RTLD_NOW);
-    if (!h) h = dlopen("/system/lib64/libnativewindow.so", RTLD_NOW);
+
+    void* h = shim_dlopen("libnativewindow.so", RTLD_NOW);
+    if (!h) h = shim_dlopen("/system/lib64/libnativewindow.so", RTLD_NOW);
     if (h) {
         ahb_lib = h;
-        *(void**)&ahb_alloc   = dlsym(h, "AHardwareBuffer_allocate");
-        *(void**)&ahb_desc    = dlsym(h, "AHardwareBuffer_describe");
-        *(void**)&ahb_handle  = dlsym(h, "AHardwareBuffer_getNativeHandle");
-        *(void**)&ahb_release = dlsym(h, "AHardwareBuffer_release");
-        *(void**)&ahb_acquire = dlsym(h, "AHardwareBuffer_acquire");
+        *(void**)&ahb_alloc       = shim_dlsym(h, "AHardwareBuffer_allocate");
+        *(void**)&ahb_desc        = shim_dlsym(h, "AHardwareBuffer_describe");
+        *(void**)&ahb_handle      = shim_dlsym(h, "AHardwareBuffer_getNativeHandle");
+        *(void**)&ahb_release     = shim_dlsym(h, "AHardwareBuffer_release");
+        *(void**)&ahb_acquire     = shim_dlsym(h, "AHardwareBuffer_acquire");
+        *(void**)&ahb_send_handle = shim_dlsym(h, "AHardwareBuffer_sendHandleToUnixSocket");
+
         static const char* mangled =
             "_ZN7android38AHardwareBuffer_to_ANativeWindowBufferEP15AHardwareBuffer";
-        *(void**)&ahb_to_anwb = dlsym(h, mangled);
+        *(void**)&ahb_to_anwb = shim_dlsym(h, mangled);
         if (!ahb_to_anwb) *(void**)&ahb_to_anwb = dlsym(RTLD_DEFAULT, mangled);
-        if (!ahb_to_anwb) {
-            void* h2 = dlopen("/system/lib64/libnativewindow.so", RTLD_NOW);
-            if (h2) *(void**)&ahb_to_anwb = dlsym(h2, mangled);
-        }
+        (void)shim_dlerror();
+
         DBG("[shim] AHardwareBuffer_to_ANativeWindowBuffer: %s\n", ahb_to_anwb ? "found" : "NOT found");
     }
+
     ahb_state = (ahb_alloc && ahb_desc && ahb_handle && ahb_release) ? 1 : -1;
     if (ahb_state < 0) DBG("[shim] AHardwareBuffer unavailable\n");
     return ahb_state > 0 ? 0 : -1;
 }
+
 
 static char g_device_obj;
 
@@ -848,25 +854,37 @@ static void* present_worker(void* arg) {
             pthread_mutex_unlock(&s->mu);
 
             long tf0 = now_us();
+            int ready = 1;
             if (ffd >= 0) {
                 mali_fence_t f = { .fd = ffd, .sync = sync };
                 int wr = mali_fence_wait(ffd, 1000);
-                if (wr <= 0) DBG("[shim] native fence wait %s\n", wr == 0 ? "timed out" : "failed");
+                if (wr != 1) {
+                    DBG("[shim] native fence wait %s; withholding frame\n", wr == 0 ? "timed out" : "failed");
+                    ready = 0;
+                }
                 mali_fence_release(&G.fctx, G.dpy, &f);
             } else {
-                if (sync && wait_sync) wait_sync(G.dpy, sync, 0, 1000000000ULL);
+                if (sync && (!wait_sync || wait_sync(G.dpy, sync, 0, 1000000000ULL) != 0x30F6)) {
+                    DBG("[shim] EGL fence wait failed or timed out; withholding frame\n");
+                    ready = 0;
+                }
                 if (sync && destroy_sync) destroy_sync(G.dpy, sync);
             }
             long tf = now_us() - tf0;
             stall_check(s, tf, "fence wait");
-            s->t_pres[slot] = now_us();
-            if (s->kind == KIND_WL) swl_present(s, slot);
-            else present_slot(s, slot);
+            if (ready) {
+                s->t_pres[slot] = now_us();
+                if (s->kind == KIND_WL) swl_present(s, slot);
+                else present_slot(s, slot);
+            }
 
             pthread_mutex_lock(&s->mu);
             s->st_fence += tf;
-            if (s->no_idle) { s->slots[slot].busy = 0; pthread_cond_broadcast(&s->cv_free); }
-            else if (s->slots[slot].busy) s->inflight++;
+            if (!ready) continue;
+            if (s->kind == KIND_WL && s->no_idle) {
+                s->slots[slot].busy = 0;
+                pthread_cond_broadcast(&s->cv_free);
+            } else if (s->slots[slot].busy) s->inflight++;
             continue;
         }
         if (s->inflight > 0 && !s->no_idle && !s->ev_active && s->kind == KIND_X11) {
@@ -977,18 +995,14 @@ static int acquire_slot(shim_surf* s) {
     int k = first_free(s);
     if (k < 0 && !s->no_idle) {
         struct timespec ts; ms_deadline(&ts, 300);
-        while ((k = first_free(s)) < 0) {
+        while (!s->stop && (k = first_free(s)) < 0) {
             if (pthread_cond_timedwait(&s->cv_free, &s->mu, &ts) == ETIMEDOUT) {
-                DBG("[shim] present: server not sending IDLE_NOTIFY, continuing without waiting\n");
-                s->no_idle = 1;
-                s->inflight = 0;
-                for (int i = 0; i < s->nbuf; i++) s->slots[i].busy = 0;
-                k = s->current_slot;
+                DBG("[shim] present: no free slot after 300 ms; dropping frame\n");
                 break;
             }
         }
     }
-    if (k < 0) k = s->current_slot;
+    if (s->stop) k = -1;
     pthread_mutex_unlock(&s->mu);
     return k;
 }
@@ -1171,6 +1185,41 @@ static void* make_egl_image(void* ab, void* (*get_cb)(void*),
     return NULL;
 }
 
+static int x11_import_ahb(shim_surf* s, dmabuf_slot_t* sl, uint32_t stride, int verbose) {
+    int sockets[2];
+    const char* opt_in = getenv("SHIM_AHB_SOCKET");
+    if (!opt_in || strcmp(opt_in, "1") || !ahb_send_handle ||
+        socketpair(AF_UNIX, SOCK_STREAM, 0, sockets)) return -1;
+
+    sl->pixmap = xcb_generate_id(G.xc);
+    int32_t buffer_fd = sockets[1];
+    xcb_void_cookie_t ck = xcb_dri3_pixmap_from_buffers_checked(
+        G.xc, sl->pixmap, s->win, 1, s->w, s->h, stride,
+        0, 0, 0, 0, 0, 0, 0,
+        (uint8_t)(s->depth ? s->depth : 24), 32, 1255, &buffer_fd);
+    xcb_flush(G.xc);
+    /* XCB takes the descriptor sent with the request. */
+    struct pollfd ready = { .fd = sockets[0], .events = POLLIN };
+    int polled;
+    do { polled = poll(&ready, 1, 3000); } while (polled < 0 && errno == EINTR);
+    uint8_t request = 0;
+    int sent = polled == 1 && (ready.revents & POLLIN) &&
+               read(sockets[0], &request, 1) == 1 && request == 1 &&
+               ahb_send_handle(sl->ab, sockets[0]) == 0;
+    close(sockets[0]);
+    xcb_generic_error_t* err = xcb_request_check(G.xc, ck);
+    if (!sent || err) {
+        if (verbose) DBG("[shim] AHB DRI3 import failed (request=%d, error=%d)\n",
+                         sent, err ? err->error_code : 0);
+        free(err);
+        sl->pixmap = 0;
+        return -1;
+    }
+    return 0;
+}
+
+
+  
 static int build_slot(shim_surf* s, int idx, int fmt, int verbose,
                       void* (*get_cb)(void*),
                       void* (*create_img)(void*, void*, unsigned, void*, const int*),
@@ -1200,23 +1249,27 @@ static int build_slot(shim_surf* s, int idx, int fmt, int verbose,
     if (verbose) DBG("[shim] dmabuf: using fd %d of %d\n", fd, nh->numFds);
 
     int dfd = dup(fd);
-    if (dfd < 0) goto fail;
+        if (dfd < 0) goto fail;
     if (s->kind == KIND_WL) {
         if (swl_create_buf(s, idx, dfd, s->w, s->h, stride)) {
             if (verbose) DBG("[shim] dmabuf: wl_buffer creation failed (slot %d)\n", idx);
             goto fail;
         }
     } else {
-        sl->pixmap = xcb_generate_id(G.xc);
-        xcb_void_cookie_t ck = xcb_dri3_pixmap_from_buffer_checked(
-            G.xc, sl->pixmap, s->win, size, s->w, s->h, (uint16_t)stride,
-            (uint8_t)(s->depth ? s->depth : 24), 32, dfd);
-        xcb_generic_error_t* err = xcb_request_check(G.xc, ck);
-        if (err) {
-            if (verbose)
-                DBG("[shim] dmabuf: DRI3 pixmap_from_buffer rejected (error %d, format %d)\n",
-                    err->error_code, fmt);
-            free(err); sl->pixmap = 0; goto fail;
+        if (x11_import_ahb(s, sl, stride, verbose)) {
+            int dfd = dup(fd);
+            if (dfd < 0) goto fail;
+            sl->pixmap = xcb_generate_id(G.xc);
+            xcb_void_cookie_t ck = xcb_dri3_pixmap_from_buffer_checked(
+                G.xc, sl->pixmap, s->win, size, s->w, s->h, (uint16_t)stride,
+                (uint8_t)(s->depth ? s->depth : 24), 32, dfd);
+            xcb_generic_error_t* err = xcb_request_check(G.xc, ck);
+            if (err) {
+                if (verbose)
+                    DBG("[shim] dmabuf: DRI3 pixmap_from_buffer rejected (error %d, format %d)\n",
+                        err->error_code, fmt);
+                free(err); sl->pixmap = 0; goto fail;
+            }
         }
     }
 
@@ -1479,13 +1532,18 @@ static void dmabuf_swap(shim_surf* s) {
         pthread_mutex_lock(&s->mu);
         k = first_free(s);
         pthread_mutex_unlock(&s->mu);
-        if (k < 0 && !s->no_idle) {
+        if (k < 0 && !(s->kind == KIND_WL && s->no_idle)) {
             s->st_drop++;
             if (stats) stats_report(s, now_us());
             return;
         }
         if (k < 0) k = s->current_slot;
     } else k = (s->kind == KIND_WL) ? swl_acquire_slot(s) : acquire_slot(s);
+      if (k < 0) {
+        s->st_drop++;
+        if (stats) stats_report(s, now_us());
+        return;
+      }
     long ta1 = now_us();
     dmabuf_slot_t* sl = &s->slots[k];
 

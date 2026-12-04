@@ -83,11 +83,11 @@ DRI_CFLAGS := -D_GNU_SOURCE -I$(DRI_DIR)/Include -I$(PREFIX)/include
 # ---- GLES ----
 GLES_DIR      := API/GLES
 GLES_SRC      := $(GLES_DIR)/Scripts/libGLESv2_shim.c
-GLES_CM_SRC   := $(GLES_SRC) # sau un fișier separat dacă ai unul dedicat
+GLES_CM_SRC   := $(GLES_SRC)
 GLES_DEPS     := $(wildcard $(GLES_DIR)/Include/*) $(wildcard API/EGL/Include/*)
 GLES_OUT      := $(BUILD)/libGLESv2.so.2
 GLES_CM_OUT   := $(BUILD)/libGLESv1_CM.so.1
-GLES_CFLAGS   := -I$(GLES_DIR)/Include -IAPI/EGL/Include
+GLES_CFLAGS   := -I$(GLES_DIR)/Include -IAPI/EGL/Include -IAPI/Vulkan/Include
 GLES_CM_CFLAGS:= $(GLES_CFLAGS) -DGLES_CM_SHIM
 GLES_LIBS     := -lxcb -lxcb-dri3 -lxcb-present -ldl -lpthread
 
@@ -116,7 +116,7 @@ EGL_OBJ    := $(patsubst $(EGL_DIR)/Scripts/%.c,$(BUILD)/egl/%.o,$(EGL_SRC)) \
               $(patsubst $(WL_GEN)/%.c,$(BUILD)/egl/%.o,$(EGL_GEN_C))
 EGL_DEPS   := $(wildcard $(EGL_DIR)/Include/*)
 EGL_OUT    := $(BUILD)/libEGL.so.1
-EGL_CFLAGS := -I$(EGL_DIR)/Include -I$(WL_GEN) -I$(PREFIX)/include
+EGL_CFLAGS := -I$(EGL_DIR)/Include -I$(WL_GEN) -I$(PREFIX)/include -IAPI/Vulkan/Include
 EGL_LIBS   := -lxcb -lxcb-dri3 -lxcb-present -lwayland-client -lwayland-server -ldl -lpthread
 
 # ---- SPIRV-Cross (GL_ARB_gl_spirv, API/GL/Scripts/gl_spirv.c) ----
@@ -139,7 +139,7 @@ GL_DEPS       := $(wildcard $(GL_DIR)/Scripts/*) $(wildcard $(GL_DIR)/Include/*)
                  $(GLES_DIR)/Scripts/libGLESv2_shim.c $(GLES_DEPS) src/bcdec/bcdec.h
 GL_CFLAGS     := -I$(GL_DIR)/Include -I$(GL_DIR)/Scripts \
                  -I$(GLES_DIR)/Scripts -I$(GLES_DIR)/Include -IAPI/EGL/Include \
-                 -Isrc/bcdec -I$(PREFIX)/include \
+                 -IAPI/Vulkan/Include -Isrc/bcdec -I$(PREFIX)/include \
                  -Wno-unused-function -Wno-misleading-indentation -DGLX_SHIM_BUILD
 GL_CXXFLAGS   := -std=c++17 -fvisibility=hidden -I$(GL_DIR)/Include \
                  -Wno-unused-function -Wno-unused-variable
