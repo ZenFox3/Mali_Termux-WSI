@@ -46,6 +46,7 @@ No root, no custom kernel, no modifications to the system partition.
 
 - [Overview](#overview)
 - [Building](#building)
+- [Notes](#notes)
 - [Vulkan](#vulkan)
 - [OpenGL](#opengl)
 - [WGL](#wgl)
@@ -93,6 +94,10 @@ Repository layout:
     API/dri/           VA-API driver (MediaCodec backend)
     src/               Bundled third-party code (libtess2, GLFW headers, bcdec)
     makefile           Build orchestration
+
+## Notes
+
+When using X11 with `-glamor` (`termux-x11 ... -glamor`), run GL/GLES apps with `SHIM_AHB_SOCKET=1 SHIM_PRESENT_COPY=0`
 
 ## Building
 
