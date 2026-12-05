@@ -340,6 +340,7 @@ static struct {
 static __thread int T_err;
 static __thread shim_surf* T_surf;
 static __thread int T_cur_gl;   /* API of the current context */
+static __thread int T_cur_vg;
 
 static inline shim_surf* cur_surf(void) {
     shim_surf* s = T_surf;
@@ -2002,7 +2003,8 @@ EXPORT void* eglGetPlatformDisplay(unsigned platform, void* native, const intptr
 PT(unsigned, eglGetConfigs, (void* d, void** c, int n, int* num), (d, c, n, num))
 
 static __thread int g_gl_mapped;
-
+static __thread int g_vg_mapped;
+                
 static int want_es1(void) {
     static int v = -1;
     if (v < 0) {
@@ -2013,7 +2015,14 @@ static int want_es1(void) {
     return v;
 }
 
-
+static int ctx_is_vg(void* ctx) {
+    int r = 0;
+    if (!ctx) return 0;
+    pthread_mutex_lock(&G.mu);
+    for (int i = 0; i < G.nctx; i++) if (G.ctx[i] == ctx) { r = G.api[i] == 3; break; }
+    pthread_mutex_unlock(&G.mu);
+    return r;
+}
 
 /* GL API is active: explicit bind or GL-only mode (where ES is disabled) */
 static inline int gl_api_active(void) { return g_gl_mapped || api_mode() == 1; }
@@ -2030,6 +2039,12 @@ EXPORT unsigned eglBindAPI(unsigned api) {
     static unsigned (*f)(unsigned);
     if (!f) *(void**)&f = rsym("eglBindAPI");
     if (!f) return 0;
+    if (api == 0x30A1) {
+        if (api_mode() == 1) { SET_ERR(E_BAD_PARAMETER); return 0; }
+        g_gl_mapped = 0; g_vg_mapped = 1;
+        return f(0x30A0);              /* Mali stays on ES */
+    }
+    g_vg_mapped = 0;
     if (api == 0x30A2) {            /* EGL_OPENGL_API -> ES */
         DBG("[shim] eglBindAPI(OPENGL) -> OPENGL_ES\n");
         g_gl_mapped = 1;
@@ -2043,7 +2058,11 @@ EXPORT unsigned eglQueryAPI(void) {
     static unsigned (*f)(void);
     if (!f) *(void**)&f = rsym("eglQueryAPI");
     unsigned r = f ? f() : 0;
-    return (gl_api_active() && r == 0x30A0) ? 0x30A2 : r;
+    if (r == 0x30A0) {
+        if (gl_api_active()) return 0x30A2; /* Map ES back to OpenGL */
+        if (g_vg_mapped) return 0x30A1;   /* Map ES back to OpenVG */
+    }
+    return r;
 }
 
 EXPORT unsigned eglChooseConfig(void* d, const int* at, void** c, int n, int* num) {
@@ -2052,24 +2071,31 @@ EXPORT unsigned eglChooseConfig(void* d, const int* at, void** c, int n, int* nu
     if (!f) *(void**)&f = rsym("eglChooseConfig");
     if (!f) return 0;
 
-    int want_gl = 0, want_es = 0;
+    int want_gl = 0, want_es = 0, want_vg = 0;
     for (const int* a = at; a && a[0] != E_NONE; a += 2)
         if ((a[0] == 0x3040 || a[0] == 0x3042) && a[1] != -1) {
             if (a[1] & 0x8)  want_gl = 1;
-            if (a[1] & 0x45) want_es = 1;   /* ES1 | ES2 | ES3 */
+            if (a[1] & 0x2)  want_vg = 1;            /* EGL_OPENVG_BIT */
+            if (a[1] & 0x45) want_es = 1;            /* ES1 | ES2 | ES3 */
         }
-    if ((api_mode() == 2 && want_gl) || (api_mode() == 1 && want_es && !want_gl)) {
+    if ((api_mode() == 2 && want_gl) ||
+        (api_mode() == 1 && ((want_es && !want_gl) || (want_vg && !want_gl)))) {
         if (num) *num = 0;
-        return 1;                           /* No matching config in restricted API mode */
+        return 1;                                    /* No matching config in restricted API mode */
     }
 
     int tmp[128], k = 0;
     for (const int* a = at; a && a[0] != E_NONE && k < 120; a += 2) {
         int key = a[0], val = a[1];
-        if ((key == 0x3040 || key == 0x3042) && val != -1 && (val & 0x8)) {
-            val = (val & ~0x8) | (want_es1() ? 0x1 : 0x4);
+        if (key == 0x3040 || key == 0x3042) {
+            if (val != -1 && (val & 0x8)) {
+                val = (val & ~0x8) | (want_es1() ? 0x1 : 0x4);
+            }
+            if (val != -1 && g_vg_mapped && (val & 0x2)) {
+                val = (val & ~0x2) | 0x4;            /* Map VG bit onto ES2/ES3 */
+            }
         }
-        tmp[k++] = key; 
+        tmp[k++] = key;
         tmp[k++] = val;
     }
     tmp[k] = E_NONE;
@@ -2078,6 +2104,7 @@ EXPORT unsigned eglChooseConfig(void* d, const int* at, void** c, int n, int* nu
     DBG("[shim] eglChooseConfig -> %u (num=%d)\n", r, num ? *num : -1);
     return r;
 }
+
 
 PT(void*, eglCreatePbufferSurface, (void* d, void* c, const int* at), (d, c, at))
 PT(void*, eglCreatePbufferFromClientBuffer, (void* d, unsigned t, void* b, void* c, const int* at), (d, t, b, c, at))
@@ -2089,6 +2116,7 @@ EXPORT unsigned eglReleaseThread(void) {
     g_gl_mapped = 0;
     T_surf = NULL;
     T_cur_gl = 0;
+    T_cur_vg = 0; g_vg_mapped = 0;
     if (shim_init()) return 0;
     static unsigned (*f)(void);
     if (!f) *(void**)&f = rsym("eglReleaseThread");
@@ -2609,7 +2637,7 @@ EXPORT const char* eglQueryString(void* d, int name) {
     }
     if (name == 0x308D)   /* EGL_CLIENT_APIS */
         return api_mode() == 1 ? "OpenGL" :
-               api_mode() == 2 ? "OpenGL_ES" : "OpenGL OpenGL_ES";
+               api_mode() == 2 ? "OpenGL_ES" : "OpenGL OpenGL_ES OpenVG";
     if (shim_init()) return NULL;
     static const char* (*f)(void*, int);
     if (!f) *(void**)&f = rsym("eglQueryString");
@@ -2694,13 +2722,17 @@ EXPORT unsigned eglGetConfigAttrib(void* d, void* cfg, int attr, int* v) {
         }
         if (attr == 0x3040 || attr == 0x3042) {
             if (api_mode() == 1)            *v = (*v & 0x45) ? 0x8 : 0;
-            else if (api_mode() == 0 && (*v & 0x4)) *v |= 0x8;
+            else if (api_mode() == 0 && (*v & 0x4)) {
+                *v |= 0x8;                              /* Advertise OpenGL support */
+                *v |= 0x2;                              /* Advertise OpenVG emulation over ES */
+            }
             /* mode 2: report only what the driver supports, without OPENGL_BIT */
         }
         if (attr == 0x302F) *v = 4;
     }
     return r;
 }
+
 
 EXPORT void* eglCreateWindowSurface(void* d, void* cfg, unsigned long win, const int* at) {
     (void)cfg; (void)at;
@@ -2901,9 +2933,11 @@ EXPORT void* eglCreateContext(void* d, void* cfg, void* share, const int* at) {
     at = fil;
 
     int gl_m = gl_api_active();
+    int vg_m = g_vg_mapped;
 
     /* Log cleaned input attributes */
-    DBG("[shim] ctx request: gl_m=%d (g_gl_mapped=%d) share=%p\n", gl_m, g_gl_mapped, share);
+    DBG("[shim] ctx request: gl_m=%d vg_m=%d (g_gl_mapped=%d) share=%p\n",
+        gl_m, vg_m, g_gl_mapped, share);
     for (const int* a = at; a && a[0] != E_NONE; a += 2)
         DBG("[shim]   ctx attr 0x%x = 0x%x\n", a[0], a[1]);
 
@@ -2925,9 +2959,20 @@ EXPORT void* eglCreateContext(void* d, void* cfg, void* share, const int* at) {
         san[k++] = 0x3098; san[k++] = v;
         san[k] = E_NONE;
         at = san;
+    } else if (vg_m) {
+        /* VG -> ES2/ES3: ignore EGL_CONTEXT_CLIENT_VERSION and force ES3 */
+        int k = 0;
+        for (const int* a = at; a && a[0] != E_NONE && k < 56; a += 2) {
+            if (a[0] == 0x3098) continue;
+            san[k++] = a[0]; san[k++] = a[1];
+        }
+        san[k++] = 0x3098; san[k++] = 3;
+        san[k] = E_NONE;
+        at = san;
     }
+
     int es1 = gl_m && want_es1();
-    int ver = gl_m ? 2 : 1, has_ver = 0;
+    int ver = vg_m ? 3 : (gl_m ? 2 : 1), has_ver = 0;
     int rst = 0x31BE;
     for (const int* a = at; a && a[0] != E_NONE; a += 2) {
         if (a[0] == 0x3098) { ver = a[1]; has_ver = 1; }
@@ -2948,6 +2993,30 @@ EXPORT void* eglCreateContext(void* d, void* cfg, void* share, const int* at) {
         c = f(d, cfg, share, tmp);
         int e = c ? 0 : ctx_err();
         DBG("[shim] eglCreateContext ES1 -> %p err=0x%x\n", c, e);
+    } else if (vg_m) {
+        /* VG -> ES3 first, then fallback to ES2 */
+        int tmp[64], k = 0, seen = 0;
+        for (const int* a = at; a && a[0] != E_NONE && k < 58; a += 2) {
+            if (a[0] == 0x3098) { seen = 1; tmp[k++] = a[0]; tmp[k++] = 3; }
+            else { tmp[k++] = a[0]; tmp[k++] = a[1]; }
+        }
+        if (!seen) { tmp[k++] = 0x3098; tmp[k++] = 3; }
+        tmp[k] = E_NONE;
+
+        c = f(d, cfg, share, tmp);
+        int e = c ? 0 : ctx_err();
+        DBG("[shim] eglCreateContext VG->ES3 -> %p err=0x%x\n", c, e);
+        if (c) {
+            ver = 3;
+        } else {
+            for (k = 0; tmp[k] != E_NONE; k += 2) {
+                if (tmp[k] == 0x3098) tmp[k + 1] = 2;
+            }
+            c = f(d, cfg, share, tmp);
+            int e_es2 = c ? 0 : ctx_err();
+            DBG("[shim] eglCreateContext VG->ES2 fallback -> %p err=0x%x\n", c, e_es2);
+            if (c) ver = 2;
+        }
     } else if (ver == 2 && !getenv("WSI_NO_UPGRADE")) {
         int tmp[64], k = 0, seen = 0;
         for (const int* a = at; a && a[0] != E_NONE && k < 58; a += 2) {
@@ -3012,12 +3081,12 @@ EXPORT void* eglCreateContext(void* d, void* cfg, void* share, const int* at) {
                 (void* (*)(int, int, int, int, int))emu_sym("glx_shim_egl_ctx");
             if (mk) gctx = mk(ver, major, minor, profile, flags);
         }
-                pthread_mutex_lock(&G.mu);
+        pthread_mutex_lock(&G.mu);
         if (G.nctx < 64) {
             G.ctx[G.nctx] = c;
             G.ver[G.nctx] = ver;
             G.rst[G.nctx] = rst;
-            G.api[G.nctx] = gl_m ? 2 : 1;
+            G.api[G.nctx] = vg_m ? 3 : (gl_m ? 2 : 1);
             G.gctx[G.nctx] = gctx;
             G.nctx++;
         } else if (gctx) {
@@ -3025,10 +3094,10 @@ EXPORT void* eglCreateContext(void* d, void* cfg, void* share, const int* at) {
             if (fr) fr(gctx);
         }
         pthread_mutex_unlock(&G.mu);
-
     }
     return c;
 }
+
 
 EXPORT unsigned eglDestroyContext(void* d, void* ctx) {
     if (shim_init()) return 0;
@@ -3075,7 +3144,7 @@ EXPORT unsigned eglDestroyContext(void* d, void* ctx) {
     }
     return r;
 }
-
+  
 EXPORT unsigned eglMakeCurrent(void* d, void* draw, void* read, void* ctx) {
     if (shim_init()) return 0;
     static unsigned (*mc)(void*, void*, void*, void*);
@@ -3088,6 +3157,7 @@ EXPORT unsigned eglMakeCurrent(void* d, void* draw, void* read, void* ctx) {
         if (r) {
             T_surf = NULL;
             T_cur_gl = ctx ? ctx_is_gl(ctx) : 0;
+            T_cur_vg = ctx ? ctx_is_vg(ctx) : 0;
             set_emu_ctx(ctx);
         }
         return r;
@@ -3097,12 +3167,14 @@ EXPORT unsigned eglMakeCurrent(void* d, void* draw, void* read, void* ctx) {
         mc(d, NULL, NULL, NULL);
         T_surf = NULL;
         T_cur_gl = 0;
+        T_cur_vg = 0;
         set_emu_ctx(NULL);
         SET_ERR(E_BAD_ALLOC);
         return 0;
     }
     T_surf = s;
     T_cur_gl = ctx_is_gl(ctx);
+    T_cur_vg = ctx_is_vg(ctx);
     set_emu_ctx(ctx);
     return 1;
 }
@@ -3187,6 +3259,9 @@ EXPORT unsigned shim_x11_default_fbo(void) {
     return cs ? surf_default_fbo(cs) : 0;
 }
 
+EXPORT void* shim_egl_vg_context(void) { return T_cur_vg ? eglGetCurrentContext() : NULL; }
+EXPORT int   shim_egl_vg_default_fbo(void) { return (int)shim_x11_default_fbo(); }
+  
   EXPORT int shim_x11_cur_gl(void) { return T_cur_gl; }
   
 static int is_valid_device(void* dev) { return dev == (void*)&g_device_obj; }
@@ -3737,10 +3812,13 @@ EXPORT void* eglGetProcAddress(const char* name) {
         PA(eglCreatePlatformWindowSurfaceEXT), PA(eglCreatePlatformWindowSurface),
         PA(eglCreatePixmapSurface), PA(eglCreatePlatformPixmapSurfaceEXT),
         PA(eglCreatePlatformPixmapSurface), PA(eglCreatePbufferSurface),
-        PA(eglDestroySurface), PA(eglQuerySurface), PA(eglSurfaceAttrib), 
+        PA(eglDestroySurface), PA(eglQuerySurface), PA(eglSurfaceAttrib),
         PA(eglDebugMessageControlKHR), PA(eglQueryDebugKHR), PA(eglLabelObjectKHR),
         PA(eglGetNativeClientBufferANDROID),
-        PA(eglQueryDevicesEXT), PA(eglUnsignalSyncEXT), PA(eglQueryDeviceBinaryEXT), PA(eglGetDisplayDriverName), PA(eglGetDisplayDriverConfig), PA(eglExportDMABUFImageQueryMESA), PA(eglExportDMABUFImageMESA), PA(eglCreateDRMImageMESA), PA(eglExportDRMImageMESA),
+        PA(eglQueryDevicesEXT), PA(eglUnsignalSyncEXT), PA(eglQueryDeviceBinaryEXT),
+        PA(eglGetDisplayDriverName), PA(eglGetDisplayDriverConfig),
+        PA(eglExportDMABUFImageQueryMESA), PA(eglExportDMABUFImageMESA),
+        PA(eglCreateDRMImageMESA), PA(eglExportDRMImageMESA),
         PA(eglBindAPI), PA(eglQueryAPI), PA(eglWaitClient), PA(eglWaitGL), PA(eglWaitNative),
         PA(eglReleaseThread), PA(eglCreateContext), PA(eglDestroyContext), PA(eglMakeCurrent),
         PA(eglGetCurrentContext), PA(eglGetCurrentSurface), PA(eglGetCurrentDisplay),
@@ -3753,24 +3831,24 @@ EXPORT void* eglGetProcAddress(const char* name) {
         PA(eglQueryDeviceAttribEXT), PA(eglQueryDeviceStringEXT),
         PA(eglQueryDmaBufFormatsEXT), PA(eglQueryDmaBufModifiersEXT),
         PA(eglPostSubBufferNV), PA(eglSignalSyncKHR), PA(eglCreateWaylandBufferFromImageWL),
-      PA(eglBindWaylandDisplayWL), PA(eglUnbindWaylandDisplayWL), PA(eglQueryWaylandBufferWL),
-        { "glBindFramebuffer", (void*)shim_glBindFramebuffer },
+        PA(eglBindWaylandDisplayWL), PA(eglUnbindWaylandDisplayWL), PA(eglQueryWaylandBufferWL),
+        { "glBindFramebuffer",    (void*)shim_glBindFramebuffer },
         { "glBindFramebufferOES", (void*)shim_glBindFramebuffer },
     };
     if (!name) return NULL;
 
-    /* 1. Shader / string hooks: from libGL when GL symbols are active, otherwise from GLES shim */
+    /* 1. Shader / string hooks */
     if (!strcmp(name, "glShaderSource") || !strcmp(name, "glGetString") ||
         !strcmp(name, "glGetStringi")   || !strcmp(name, "glGetIntegerv")) {
         void* p = NULL;
         if (gl_sym_active()) {
-            p = emu_sym(name);                 /* loads libGL if needed when GL symbols are active */
+            p = emu_sym(name);
         } else {
             void* h = dlopen("libGL.so.1", RTLD_NOW | RTLD_NOLOAD);
             if (!h) h = dlopen("libGL.so", RTLD_NOW | RTLD_NOLOAD);
             if (h) p = dlsym(h, name);
         }
-        if (!p) p = gles_shim_sym(name);       /* ES-only app: essl hook */
+        if (!p) p = gles_shim_sym(name);
         if (p) return p;
     }
 
@@ -3782,10 +3860,21 @@ EXPORT void* eglGetProcAddress(const char* name) {
         }
     }
 
-    /* 3. Remaining static table and GL emulation symbols */
+    /* 3. OpenVG entry points */
+    if (name[0] == 'v' && name[1] == 'g') {
+        static void* vg_h;
+        if (!vg_h) vg_h = dlopen("libOpenVG.so", RTLD_NOW | RTLD_NOLOAD);
+        if (!vg_h) vg_h = dlopen("libOpenVG.so", RTLD_NOW | RTLD_GLOBAL);
+        if (vg_h) {
+            void* p = dlsym(vg_h, name);
+            if (p) return p;
+        }
+    }
+
+    /* 4. Static table and GL emulation symbols */
     for (unsigned i = 0; i < sizeof tab / sizeof tab[0]; i++)
         if (!strcmp(name, tab[i].n)) return tab[i].f;
-    if (gl_sym_active() && name[0]=='g' && name[1]=='l' && name[2]!='X') {
+    if (gl_sym_active() && name[0] == 'g' && name[1] == 'l' && name[2] != 'X') {
         void* p = gl_self_sym(name);
         if (p) return p;
     }

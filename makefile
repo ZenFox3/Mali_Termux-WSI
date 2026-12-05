@@ -12,6 +12,7 @@ CFLAGS   += --target=$(TARGET)
 CXXFLAGS ?= -O2 -Wall -fPIC
 CXXFLAGS += --target=$(TARGET)
 BUILD    := build
+BIN      := bin
 LDFLAGS  += --target=$(TARGET) -L$(BUILD)
 MALI_CL_LIB ?= /vendor/lib64/egl/libGLES_mali.so
 NM          ?= nm
@@ -25,6 +26,20 @@ VK_WL_SRC := $(BUILD)/wayland/linux-dmabuf-protocol.c
 VK_WL_HDR := $(BUILD)/wayland/linux-dmabuf-client.h
 VK_CFLAGS := -I$(BUILD)/wayland
 VK_LIBS := -lxcb -lxcb-dri3 -lxcb-present -ldl -lpthread -lxcb-shm -lwayland-client 
+
+# BCn texture emulation (compute shaders): C++ part linked into libvulkan.so
+VK_BC_SRC    := $(VK_DIR)/Scripts/vkdt_impl.cpp
+VK_BC_OBJ    := $(BUILD)/vk/vkdt_impl.o
+VK_BC_HDRS   := $(VK_DIR)/Include/vk_desktop_texture.h $(VK_DIR)/Include/vk_desktop_texture_c.h
+# SPIR-V output dir, also the runtime default (override at runtime with VKDT_SHADER_DIR)
+VK_BC_DIR    ?= $(abspath $(VK_DIR)/bc_shaders)
+VK_BC_DEFS   := -DVKDT_DEFAULT_SHADER_DIR='"$(VK_BC_DIR)"'
+# no C++ runtime in libvulkan.so: no exceptions/RTTI, and the code uses no STL (see vk_desktop_texture.h)
+VK_CXXFLAGS  := -std=c++17 -fvisibility=hidden -fno-exceptions -fno-rtti -I$(VK_DIR)/Include -Wno-unused-function
+GLSLC        ?= glslc
+VK_BC_NAMES  := bc1 bc2 bc3 bc4 bc5 bc7 bc6h_uf16 bc6h_sf16
+VK_BC_GLSL   := $(BUILD)/bc_glsl
+VK_BC_SPV    := $(foreach n,$(VK_BC_NAMES),$(VK_BC_DIR)/$(n)_dec.spv $(VK_BC_DIR)/$(n)_enc.spv)
 
 # make XLIB=1  -> Xlib support
 ifeq ($(XLIB),1)
@@ -146,6 +161,23 @@ GL_CXXFLAGS   := -std=c++17 -fvisibility=hidden -I$(GL_DIR)/Include \
 # SPV_LIBS comes before -lc++: the SPIRV-Cross archives need libc++ symbols
 GL_LIBS       := -lxcb -lxcb-dri3 -lxcb-present -lEGL $(SPV_LIBS) -ldl -lpthread -lm -lc++ 
 
+# ---- OpenVG (over GLES) ----
+VG_DIR      := API/VG
+VG_TOOLS_DIR:= $(VG_DIR)/Tools
+VG_SRC      := $(wildcard $(VG_DIR)/Scripts/*.c)
+VG_OBJ      := $(patsubst %.c,$(BUILD)/vg/%.o,$(VG_SRC) $(TESS_SRC))
+VG_OUT      := $(BUILD)/libOpenVG.so.1
+VG_CFLAGS   := -I$(VG_DIR)/include -I$(TESS_DIR)/Include -I$(TESS_DIR)/Source \
+               -fvisibility=hidden -Wno-unused-function
+VG_LIBS     := -lGLESv2 -lEGL -lm
+# shim version (override: make vg VG_VERSION_STR=0.2.0)
+VG_VERSION_STR ?= 0.1.0
+VG_CFLAGS   += -DSHVG_VERSION='"$(VG_VERSION_STR)"'
+VG_INFO     := $(BIN)/vginfo
+VG_INFO_SRC := $(VG_TOOLS_DIR)/vginfo.c
+VG_TEST     := $(BIN)/vgtest
+VG_TEST_SRC := $(VG_TOOLS_DIR)/vgtest.c
+
 # ---- OpenCL ----
 CL_DIR      := API/CL
 CL_SRC      := $(CL_DIR)/Scripts/libOpenCL_shim.c
@@ -157,9 +189,9 @@ CL_CFLAGS   := -I$(CL_DIR)/Include -I$(BUILD)/cl -IAPI/EGL/Include
 CL_LIBS     := -ldl
 
 
-.PHONY: all vulkan glu glut glfw gbm drm dri gles gles1 egl gl cl protocols clean
+.PHONY: all vulkan bcshaders glu glut glfw gbm drm dri gles gles1 egl gl cl vg vginfo vgtest protocols clean
 
-all: vulkan gbm drm dri gles gles1 egl gl glu glut glfw cl protocols
+all: vulkan gbm drm dri gles gles1 egl gl glu glut glfw cl vg vginfo vgtest protocols
 
 vulkan: $(VK_OUT)
 glu:    $(GLU_OUT)
@@ -173,13 +205,47 @@ gles1: $(GLES_CM_OUT)
 egl:    $(EGL_OUT)
 gl:     $(GL_OUT)
 cl:     $(CL_OUT)
+vg:     $(VG_OUT)
+vginfo: $(VG_INFO)
+vgtest: $(VG_TEST)
 protocols: $(EGL_GEN_H) $(EGL_GEN_C)
 
-$(VK_OUT): $(VK_SRC) $(VK_DEPS) $(VK_WL_SRC) $(VK_WL_HDR)
+$(VK_BC_OBJ): $(VK_BC_SRC) $(VK_BC_HDRS)
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(VK_CXXFLAGS) $(VK_BC_DEFS) -c $< -o $@
+
+$(VK_OUT): $(VK_SRC) $(VK_DEPS) $(VK_WL_SRC) $(VK_WL_HDR) $(VK_BC_OBJ)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(VK_CFLAGS) $(VK_FLAGS) -shared -Wl,-soname,libvulkan.so.1 \
-		$(VK_SRC) $(VK_WL_SRC) -o $@ $(LDFLAGS) $(VK_LIBS)
+		$(VK_SRC) $(VK_WL_SRC) $(VK_BC_OBJ) -o $@ $(LDFLAGS) $(VK_LIBS)
+	@if $(NM) -D --undefined-only $@ | grep -q ' vkdtc_'; then \
+		echo "error: unresolved vkdtc_* symbols in $@ (vkdt_impl.o not linked?)"; rm -f $@; exit 1; fi
+	@# libc's own __cxa_atexit/__cxa_finalize are tagged @LIBC and are fine; anything else is the C++ runtime
+	@if $(NM) -D --undefined-only $@ | grep -E ' (_Z|__cxa_|__gxx_)' | grep -v '@LIBC' | grep -q .; then \
+		echo "error: $@ pulls in the C++ runtime (std::string/map/mutex/new in vkdt code?)"; \
+		$(NM) -D --undefined-only $@ | grep -E ' (_Z|__cxa_|__gxx_)' | grep -v '@LIBC'; rm -f $@; exit 1; fi
 	cp $(VK_OUT) $(BUILD)/libvulkan.so
+	@ls $(VK_BC_DIR)/*_dec.spv >/dev/null 2>&1 || \
+		echo "note: BCn emulation stays off until the shaders exist: make bcshaders"
+
+# ---- BCn shaders: dump GLSL from vk_desktop_texture.h, compile to SPIR-V (needs glslc) ----
+$(BUILD)/vkdt_dump: $(VK_DIR)/Include/vk_desktop_texture.h
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -std=c++17 -Wno-pragma-once-outside-header -DVKDT_GLSL_ONLY -DVKDT_DUMP_GLSL_MAIN \
+		-x c++ $< -o $@ $(LDFLAGS)
+
+$(VK_BC_GLSL)/stamp: $(BUILD)/vkdt_dump
+	@mkdir -p $(VK_BC_GLSL)
+	$(BUILD)/vkdt_dump $(VK_BC_GLSL) >/dev/null
+	@touch $@
+
+$(VK_BC_GLSL)/%.comp: $(VK_BC_GLSL)/stamp ;
+
+$(VK_BC_DIR)/%.spv: $(VK_BC_GLSL)/%.comp
+	@mkdir -p $(@D)
+	$(GLSLC) -O --target-env=vulkan1.1 $< -o $@
+
+bcshaders: $(VK_BC_SPV)
 
 $(BUILD)/glu/%.o: %.c
 	@mkdir -p $(@D)
@@ -315,7 +381,28 @@ $(CL_OUT): $(CL_SRC) $(CL_LIST_H) $(CL_MAP)
 	cp $(CL_OUT) $(BUILD)/libOpenCL.so
 
 
-clean:
-	rm -rf $(BUILD)
+# ---- OpenVG: path/paint/stroke translated to GLES, fills via libtess2 ----
+$(BUILD)/vg/%.o: %.c
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(VG_CFLAGS) -MMD -MP -c $< -o $@
 
--include $(GLU_OBJ:.o=.d) $(GLUT_OBJ:.o=.d)
+$(VG_OUT): $(VG_OBJ) | $(GLES_OUT) $(EGL_OUT)
+	@test -n "$(VG_SRC)" || { echo "error: no sources in $(VG_DIR)/Scripts (libOpenVG_shim.c missing)"; exit 1; }
+	@mkdir -p $(BUILD)
+	$(CC) $(LDFLAGS) -shared -Wl,-soname,libOpenVG.so.1 $^ -o $@ $(VG_LIBS)
+	cp $(VG_OUT) $(BUILD)/libOpenVG.so
+
+$(VG_INFO): $(VG_INFO_SRC) $(VG_OUT) $(wildcard $(VG_DIR)/include/VG/*.h)
+	@mkdir -p $(BIN)
+	$(CC) $(CFLAGS) -I$(VG_DIR)/include -DSHVG_VERSION='"$(VG_VERSION_STR)"' $< -o $@ \
+		$(LDFLAGS) -Wl,-rpath,'$$ORIGIN/../$(BUILD)' -lOpenVG -lEGL -lm
+
+$(VG_TEST): $(VG_TEST_SRC) $(VG_OUT) $(wildcard $(VG_DIR)/include/VG/*.h)
+	@mkdir -p $(BIN)
+	$(CC) $(CFLAGS) -I$(VG_DIR)/include -DSHVG_VERSION='"$(VG_VERSION_STR)"' $< -o $@ \
+		$(LDFLAGS) -Wl,-rpath,'$$ORIGIN/../$(BUILD)' -lOpenVG -lEGL -lGLESv2 -lm
+
+clean:
+	rm -rf $(BUILD) $(BIN)
+
+-include $(GLU_OBJ:.o=.d) $(GLUT_OBJ:.o=.d) $(VG_OBJ:.o=.d)

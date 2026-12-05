@@ -68,6 +68,13 @@
 #endif
 #endif
 #include <vulkan/vk_layer.h>
+#include <stddef.h>
+#ifndef WSI_NO_BC
+#include "vk_desktop_texture_c.h"
+#else
+#define vkdtc_available() 0
+#define vkdtc_patch_features(f) ((void)(f))
+#endif
 
 #ifdef _WIN32
 #include "mali_loader_stub.h"
@@ -323,6 +330,10 @@ static int wsi_clamp_features(VkPhysicalDeviceFeatures* req, const VkPhysicalDev
         if (r[i] && !h[i]) {
             r[i] = VK_FALSE;
             removed++;
+            /* textureCompressionBC is advertised by the BC emulation, the driver itself lacks it */
+            if (i == offsetof(VkPhysicalDeviceFeatures, textureCompressionBC) / sizeof(VkBool32) &&
+                vkdtc_available())
+                continue;
             if (wsi_dbg_enabled())
                 fprintf(stderr, "vulkan_debug: feature '%s' requested but not supported, disabled\n",
                         i < sizeof wsi_feat_names / sizeof *wsi_feat_names ? wsi_feat_names[i] : "?");
@@ -2445,6 +2456,259 @@ static VkResult VKAPI_CALL wsi_CreateInstance(const VkInstanceCreateInfo* ci,
 #endif
 }
 
+/* ======================================================================
+ * BCn texture emulation (vk_desktop_texture): hooks
+ * Mali has no textureCompressionBC. BC images are created as RGBA8/RGBA16F and
+ * vkCmdCopyBufferToImage / vkCmdCopyImageToBuffer run compute decoders/encoders.
+ * Build vkdt_impl.cpp into the same library. Define WSI_NO_BC to compile this out.
+ * Env: VKDT_SHADER_DIR (SPIR-V dir), VKDT_DISABLE=1 (turn emulation off).
+ * ====================================================================== */
+#ifndef WSI_NO_BC
+
+static struct {
+    PFN_vkCreateBuffer        CreateBuffer;
+    PFN_vkCreateImage         CreateImage;
+    PFN_vkDestroyImage        DestroyImage;
+    PFN_vkCreateImageView     CreateImageView;
+    PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage;
+    PFN_vkCmdCopyImageToBuffer CmdCopyImageToBuffer;
+    PFN_vkBeginCommandBuffer  BeginCommandBuffer;
+    PFN_vkResetCommandBuffer  ResetCommandBuffer;
+    PFN_vkFreeCommandBuffers  FreeCommandBuffers;
+    PFN_vkDestroyDevice       DestroyDevice;
+} wbc;
+static int wsi_bc_ready;
+
+/* Next device-level function below our hooks: the layer chain if present, else the driver. */
+static PFN_vkVoidFunction VKAPI_CALL wsi_bc_gdpa(VkDevice d, const char* n) {
+#ifndef _WIN32
+    if (g_nly && g_ly[0].gdpa) {
+        PFN_vkVoidFunction f = g_ly[0].gdpa(d, n);
+        if (f) return f;
+    }
+#endif
+    PFN_vkGetDeviceProcAddr g = wsi_real_gdpa_get();
+    return g ? g(d, n) : NULL;
+}
+
+/* ---- instance level ---- */
+static void VKAPI_CALL wsi_GetPhysicalDeviceFeatures(VkPhysicalDevice pd, VkPhysicalDeviceFeatures* f) {
+    PFN_vkGetPhysicalDeviceFeatures real = (PFN_vkGetPhysicalDeviceFeatures)
+        g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFeatures");
+    if (real) real(pd, f); else memset(f, 0, sizeof *f);
+    if (vkdtc_available()) vkdtc_patch_features(f);
+}
+
+static void VKAPI_CALL wsi_GetPhysicalDeviceFormatProperties(VkPhysicalDevice pd, VkFormat fmt,
+        VkFormatProperties* p) {
+    PFN_vkGetPhysicalDeviceFormatProperties real = (PFN_vkGetPhysicalDeviceFormatProperties)
+        g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFormatProperties");
+    if (real) real(pd, fmt, p); else memset(p, 0, sizeof *p);
+    if (vkdtc_available() && vkdtc_is_bc(fmt)) vkdtc_patch_format_props(fmt, p);
+}
+
+static void VKAPI_CALL wsi_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice pd, VkFormat fmt,
+        VkFormatProperties2* p) {
+    PFN_vkGetPhysicalDeviceFormatProperties2 real = (PFN_vkGetPhysicalDeviceFormatProperties2)
+        g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFormatProperties2");
+    if (!real) real = (PFN_vkGetPhysicalDeviceFormatProperties2)
+        g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFormatProperties2KHR");
+    if (real) real(pd, fmt, p); else memset(&p->formatProperties, 0, sizeof p->formatProperties);
+    if (vkdtc_available() && vkdtc_is_bc(fmt)) vkdtc_patch_format_props(fmt, &p->formatProperties);
+}
+
+static VkResult VKAPI_CALL wsi_GetPhysicalDeviceImageFormatProperties(VkPhysicalDevice pd, VkFormat fmt,
+        VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags,
+        VkImageFormatProperties* props) {
+    PFN_vkGetPhysicalDeviceImageFormatProperties real = (PFN_vkGetPhysicalDeviceImageFormatProperties)
+        g_real_gipa(g_c->inst, "vkGetPhysicalDeviceImageFormatProperties");
+    if (!real) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (vkdtc_available() && vkdtc_is_bc(fmt)) {
+        VkFormat st = vkdtc_storage_format(fmt);
+        if (st == VK_FORMAT_UNDEFINED || tiling == VK_IMAGE_TILING_LINEAR || type != VK_IMAGE_TYPE_2D) {
+            memset(props, 0, sizeof *props);
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        fmt = st;
+        usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        flags &= ~VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
+        if (st == VK_FORMAT_R8G8B8A8_UNORM) flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    }
+    return real(pd, fmt, type, tiling, usage, flags, props);
+}
+
+static VkResult VKAPI_CALL wsi_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice pd,
+        const VkPhysicalDeviceImageFormatInfo2* in, VkImageFormatProperties2* out) {
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 real = (PFN_vkGetPhysicalDeviceImageFormatProperties2)
+        g_real_gipa(g_c->inst, "vkGetPhysicalDeviceImageFormatProperties2");
+    if (!real) real = (PFN_vkGetPhysicalDeviceImageFormatProperties2)
+        g_real_gipa(g_c->inst, "vkGetPhysicalDeviceImageFormatProperties2KHR");
+    if (!real) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (vkdtc_available() && vkdtc_is_bc(in->format)) {
+        VkFormat st = vkdtc_storage_format(in->format);
+        if (st == VK_FORMAT_UNDEFINED || in->tiling == VK_IMAGE_TILING_LINEAR || in->type != VK_IMAGE_TYPE_2D) {
+            memset(&out->imageFormatProperties, 0, sizeof out->imageFormatProperties);
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        VkPhysicalDeviceImageFormatInfo2 c = *in;
+        c.format = st;
+        c.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        c.flags &= ~VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
+        if (st == VK_FORMAT_R8G8B8A8_UNORM) c.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        return real(pd, &c, out);
+    }
+    return real(pd, in, out);
+}
+
+/* ---- device level ---- */
+static VkResult VKAPI_CALL wsi_bc_CreateBuffer(VkDevice d, const VkBufferCreateInfo* ci,
+        const VkAllocationCallbacks* a, VkBuffer* out) {
+    VkBufferCreateInfo c = *ci;
+    vkdtc_patch_buffer_ci(&c);
+    return wbc.CreateBuffer(d, &c, a, out);
+}
+
+static VkResult VKAPI_CALL wsi_bc_CreateImage(VkDevice d, const VkImageCreateInfo* ci,
+        const VkAllocationCallbacks* a, VkImage* out) {
+    if (!vkdtc_is_bc(ci->format)) return wbc.CreateImage(d, ci, a, out);
+
+    VkImageCreateInfo c;
+    if (!vkdtc_patch_image_ci(ci, &c)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+    /* A VkImageFormatListCreateInfo may list BC formats: swap them for the real view formats for
+     * the duration of the call (the list is app memory, restored below). */
+    VkImageFormatListCreateInfoKHR* fl = NULL;
+    for (const VkBaseInStructure* p = (const VkBaseInStructure*)c.pNext; p; p = p->pNext)
+        if (p->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO_KHR) {
+            fl = (VkImageFormatListCreateInfoKHR*)p;
+            break;
+        }
+    VkFormat lst[10];
+    const VkFormat* old_p = NULL;
+    uint32_t old_n = 0;
+    if (fl && fl->viewFormatCount > 0 && fl->viewFormatCount <= 8) {
+        uint32_t n = 0;
+        lst[n++] = c.format;
+        for (uint32_t i = 0; i < fl->viewFormatCount; i++) {
+            VkFormat f = fl->pViewFormats[i];
+            if (vkdtc_is_bc(f)) f = vkdtc_native_format(f);
+            if (f == VK_FORMAT_UNDEFINED) continue;
+            uint32_t j = 0;
+            while (j < n && lst[j] != f) j++;
+            if (j == n) lst[n++] = f;
+        }
+        old_p = fl->pViewFormats; old_n = fl->viewFormatCount;
+        fl->pViewFormats = lst; fl->viewFormatCount = n;
+    }
+    VkResult r = wbc.CreateImage(d, &c, a, out);
+    if (old_p) { fl->pViewFormats = old_p; fl->viewFormatCount = old_n; }
+    if (r == VK_SUCCESS) vkdtc_track_image(*out, ci);
+    return r;
+}
+
+static void VKAPI_CALL wsi_bc_DestroyImage(VkDevice d, VkImage img, const VkAllocationCallbacks* a) {
+    vkdtc_untrack_image(img);
+    wbc.DestroyImage(d, img, a);
+}
+
+static VkResult VKAPI_CALL wsi_bc_CreateImageView(VkDevice d, const VkImageViewCreateInfo* ci,
+        const VkAllocationCallbacks* a, VkImageView* out) {
+    VkImageViewCreateInfo c;
+    VkImageViewUsageCreateInfo u;
+    if (vkdtc_patch_view_ci(ci, &c, &u)) return wbc.CreateImageView(d, &c, a, out);
+    return wbc.CreateImageView(d, ci, a, out);
+}
+
+static void VKAPI_CALL wsi_bc_CmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer src, VkImage dst,
+        VkImageLayout layout, uint32_t n, const VkBufferImageCopy* r) {
+    if (vkdtc_copy_buffer_to_image(cb, src, dst, layout, n, r)) return;
+    wbc.CmdCopyBufferToImage(cb, src, dst, layout, n, r);
+}
+
+static void VKAPI_CALL wsi_bc_CmdCopyImageToBuffer(VkCommandBuffer cb, VkImage src, VkImageLayout layout,
+        VkBuffer dst, uint32_t n, const VkBufferImageCopy* r) {
+    if (vkdtc_copy_image_to_buffer(cb, src, layout, dst, n, r)) return;
+    wbc.CmdCopyImageToBuffer(cb, src, layout, dst, n, r);
+}
+
+#ifdef VK_VERSION_1_3
+/* copy_commands2 variants are converted to the v1 calls (pNext extensions on regions are ignored). */
+static VkBufferImageCopy* wsi_bc_conv(const VkBufferImageCopy2* in, uint32_t n, VkBufferImageCopy* stack, uint32_t cap) {
+    VkBufferImageCopy* o = n <= cap ? stack : (VkBufferImageCopy*)malloc(n * sizeof *o);
+    if (!o) return NULL;
+    for (uint32_t i = 0; i < n; i++) {
+        o[i].bufferOffset = in[i].bufferOffset;
+        o[i].bufferRowLength = in[i].bufferRowLength;
+        o[i].bufferImageHeight = in[i].bufferImageHeight;
+        o[i].imageSubresource = in[i].imageSubresource;
+        o[i].imageOffset = in[i].imageOffset;
+        o[i].imageExtent = in[i].imageExtent;
+    }
+    return o;
+}
+
+static void VKAPI_CALL wsi_bc_CmdCopyBufferToImage2(VkCommandBuffer cb, const VkCopyBufferToImageInfo2* in) {
+    VkBufferImageCopy stack[16];
+    VkBufferImageCopy* r = wsi_bc_conv(in->pRegions, in->regionCount, stack, 16);
+    if (!r) return;
+    wsi_bc_CmdCopyBufferToImage(cb, in->srcBuffer, in->dstImage, in->dstImageLayout, in->regionCount, r);
+    if (r != stack) free(r);
+}
+
+static void VKAPI_CALL wsi_bc_CmdCopyImageToBuffer2(VkCommandBuffer cb, const VkCopyImageToBufferInfo2* in) {
+    VkBufferImageCopy stack[16];
+    VkBufferImageCopy* r = wsi_bc_conv(in->pRegions, in->regionCount, stack, 16);
+    if (!r) return;
+    wsi_bc_CmdCopyImageToBuffer(cb, in->srcImage, in->srcImageLayout, in->dstBuffer, in->regionCount, r);
+    if (r != stack) free(r);
+}
+#endif
+
+static VkResult VKAPI_CALL wsi_bc_BeginCommandBuffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo* bi) {
+    vkdtc_cmd_reset(cb);
+    return wbc.BeginCommandBuffer(cb, bi);
+}
+
+static VkResult VKAPI_CALL wsi_bc_ResetCommandBuffer(VkCommandBuffer cb, VkCommandBufferResetFlags fl) {
+    vkdtc_cmd_reset(cb);
+    return wbc.ResetCommandBuffer(cb, fl);
+}
+
+static void VKAPI_CALL wsi_bc_FreeCommandBuffers(VkDevice d, VkCommandPool pool, uint32_t n,
+        const VkCommandBuffer* cbs) {
+    for (uint32_t i = 0; i < n; i++) vkdtc_cmd_free(cbs[i]);
+    wbc.FreeCommandBuffers(d, pool, n, cbs);
+}
+
+static void VKAPI_CALL wsi_bc_DestroyDevice(VkDevice d, const VkAllocationCallbacks* a) {
+    vkdtc_device_destroy();
+    wsi_bc_ready = 0;
+    if (wbc.DestroyDevice) wbc.DestroyDevice(d, a);
+}
+
+#define WBC_LD(n) do { wbc.n = (PFN_vk##n)wsi_bc_gdpa(dev, "vk" #n); if (!wbc.n) ok = 0; } while (0)
+
+/* Called after the driver device exists. Leaves emulation off (and hooks inactive) on any failure. */
+static void wsi_bc_device_created(VkDevice dev) {
+    wsi_bc_ready = 0;
+    if (!vkdtc_available()) return;
+    int ok = 1;
+    WBC_LD(CreateBuffer); WBC_LD(CreateImage); WBC_LD(DestroyImage); WBC_LD(CreateImageView);
+    WBC_LD(CmdCopyBufferToImage); WBC_LD(CmdCopyImageToBuffer);
+    WBC_LD(BeginCommandBuffer); WBC_LD(ResetCommandBuffer); WBC_LD(FreeCommandBuffers);
+    WBC_LD(DestroyDevice);
+    if (!ok) { fprintf(stderr, "vulkan_error:: BC emulation: missing driver entry points\n"); return; }
+    if (vkdtc_device_create(dev, wsi_bc_gdpa) != VK_SUCCESS) {
+        fprintf(stderr, "vulkan_error:: BC emulation: device setup failed\n");
+        return;
+    }
+    wsi_bc_ready = 1;
+}
+
+#else  /* WSI_NO_BC */
+static void wsi_bc_device_created(VkDevice dev) { (void)dev; }
+#endif /* WSI_NO_BC */
+
 static VkResult wsi_device_created(VkPhysicalDevice pd, const VkDeviceCreateInfo* ci, VkDevice dev) {
     g_c->pd  = pd;
     g_c->dev = dev;
@@ -2453,7 +2717,9 @@ static VkResult wsi_device_created(VkPhysicalDevice pd, const VkDeviceCreateInfo
     PFN_vkGetDeviceQueue gq = gd ? (PFN_vkGetDeviceQueue)gd(dev, "vkGetDeviceQueue") : NULL;
     if (!gq) return VK_ERROR_INITIALIZATION_FAILED;
     gq(dev, g_c->qfi, 0, &g_c->queue);
-    return wsi_load(g_c) ? VK_ERROR_INITIALIZATION_FAILED : VK_SUCCESS;
+    if (wsi_load(g_c)) return VK_ERROR_INITIALIZATION_FAILED;
+    wsi_bc_device_created(dev);
+    return VK_SUCCESS;
 }
 
 static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo* ci,
@@ -2595,6 +2861,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceFeatures2(VkPhysicalDevice pd,
     if (!real) real = (PFN_vkGetPhysicalDeviceFeatures2)
         g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFeatures2KHR");
     if (real) real(pd, f); else memset(&f->features, 0, sizeof f->features);
+    if (vkdtc_available()) vkdtc_patch_features(&f->features);
     for (VkBaseOutStructure* p = (VkBaseOutStructure*)f->pNext; p; p = p->pNext)
         if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR)
             ((VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR*)p)->swapchainMaintenance1 = VK_TRUE;
@@ -2681,6 +2948,15 @@ static const wsi_ov wsi_inst_ov[] = {
     OV("vkGetPhysicalDeviceSurfaceFormats2KHR",      wsi_GetPDSurfaceFormats2KHR),
     OV("vkGetPhysicalDeviceFeatures2",    wsi_GetPhysicalDeviceFeatures2),
     OV("vkGetPhysicalDeviceFeatures2KHR", wsi_GetPhysicalDeviceFeatures2),
+#ifndef WSI_NO_BC
+    OV("vkGetPhysicalDeviceFeatures",                   wsi_GetPhysicalDeviceFeatures),
+    OV("vkGetPhysicalDeviceFormatProperties",           wsi_GetPhysicalDeviceFormatProperties),
+    OV("vkGetPhysicalDeviceFormatProperties2",          wsi_GetPhysicalDeviceFormatProperties2),
+    OV("vkGetPhysicalDeviceFormatProperties2KHR",       wsi_GetPhysicalDeviceFormatProperties2),
+    OV("vkGetPhysicalDeviceImageFormatProperties",      wsi_GetPhysicalDeviceImageFormatProperties),
+    OV("vkGetPhysicalDeviceImageFormatProperties2",     wsi_GetPhysicalDeviceImageFormatProperties2),
+    OV("vkGetPhysicalDeviceImageFormatProperties2KHR",  wsi_GetPhysicalDeviceImageFormatProperties2),
+#endif
   #ifndef _WIN32
   OV("vkCreateAndroidSurfaceKHR", wsi_CreateAndroidSurfaceKHR),
 #endif
@@ -2721,9 +2997,42 @@ static PFN_vkVoidFunction wsi_lookup(const wsi_ov* t, const char* n) {
     return NULL;
 }
 
+#ifndef WSI_NO_BC
+/* Device-level BC hooks. Looked up BEFORE the layer chain (see wsi_gdpa/wsi_gipa) and only
+ * handed out while the emulation is active on a created device. */
+static const wsi_ov wsi_bc_ov[] = {
+    OV("vkCreateBuffer",           wsi_bc_CreateBuffer),
+    OV("vkCreateImage",            wsi_bc_CreateImage),
+    OV("vkDestroyImage",           wsi_bc_DestroyImage),
+    OV("vkCreateImageView",        wsi_bc_CreateImageView),
+    OV("vkCmdCopyBufferToImage",   wsi_bc_CmdCopyBufferToImage),
+    OV("vkCmdCopyImageToBuffer",   wsi_bc_CmdCopyImageToBuffer),
+#ifdef VK_VERSION_1_3
+    OV("vkCmdCopyBufferToImage2",    wsi_bc_CmdCopyBufferToImage2),
+    OV("vkCmdCopyBufferToImage2KHR", wsi_bc_CmdCopyBufferToImage2),
+    OV("vkCmdCopyImageToBuffer2",    wsi_bc_CmdCopyImageToBuffer2),
+    OV("vkCmdCopyImageToBuffer2KHR", wsi_bc_CmdCopyImageToBuffer2),
+#endif
+    OV("vkBeginCommandBuffer",     wsi_bc_BeginCommandBuffer),
+    OV("vkResetCommandBuffer",     wsi_bc_ResetCommandBuffer),
+    OV("vkFreeCommandBuffers",     wsi_bc_FreeCommandBuffers),
+    OV("vkDestroyDevice",          wsi_bc_DestroyDevice),
+    { NULL, NULL }
+};
+
+static PFN_vkVoidFunction wsi_bc_lookup(const char* n) {
+    if (!wsi_bc_ready) return NULL;
+    return wsi_lookup(wsi_bc_ov, n);
+}
+#else
+static PFN_vkVoidFunction wsi_bc_lookup(const char* n) { (void)n; return NULL; }
+#endif
+
+
 static PFN_vkVoidFunction VKAPI_CALL wsi_core_gipa(VkInstance i, const char* n) {
     if (!n) return NULL;
-    PFN_vkVoidFunction f = wsi_lookup(wsi_inst_ov, n);
+    PFN_vkVoidFunction f = wsi_bc_lookup(n);
+    if (!f) f = wsi_lookup(wsi_inst_ov, n);
     if (!f) f = wsi_lookup(wsi_dev_ov, n);
     return f ? f : g_real_gipa(i, n);
 }
@@ -2736,7 +3045,9 @@ static int wsi_has_suffix(const char* n, const char* suf) {
 static PFN_vkVoidFunction VKAPI_CALL wsi_core_gdpa(VkDevice d, const char* n) {
     if (!n) return NULL;
 
-    PFN_vkVoidFunction f = wsi_lookup(wsi_dev_ov, n);
+    PFN_vkVoidFunction f = wsi_bc_lookup(n);
+    if (f) return f;
+    f = wsi_lookup(wsi_dev_ov, n);
     if (f) return f;
     f = wsi_lookup(wsi_inst_ov, n);
     if (f) return f;
@@ -2768,7 +3079,9 @@ static PFN_vkVoidFunction VKAPI_CALL wsi_gipa(VkInstance i, const char* n) {
     if (!strcmp(n, "vkCreateInstance"))      return (PFN_vkVoidFunction)wsi_CreateInstance;
     if (!strcmp(n, "vkCreateDevice"))        return (PFN_vkVoidFunction)wsi_CreateDevice;
 
-    PFN_vkVoidFunction own = wsi_lookup(wsi_inst_ov, n);
+    PFN_vkVoidFunction own = wsi_bc_lookup(n);   /* before layers: BC hooks sit above the layer chain */
+    if (own) return own;
+    own = wsi_lookup(wsi_inst_ov, n);
     if (own) return own;
 
     if (g_nly && i) { PFN_vkVoidFunction f = g_ly[0].gipa(i, n); if (f) return f; }
@@ -2777,6 +3090,7 @@ static PFN_vkVoidFunction VKAPI_CALL wsi_gipa(VkInstance i, const char* n) {
 
 static PFN_vkVoidFunction VKAPI_CALL wsi_gdpa(VkDevice d, const char* n) {
     if (!n) return NULL;
+    { PFN_vkVoidFunction b = wsi_bc_lookup(n); if (b) return b; }   /* BC hooks sit above the layers */
     if (g_nly && d && g_ly[0].gdpa) { PFN_vkVoidFunction f = g_ly[0].gdpa(d, n); if (f) return f; }
     return wsi_core_gdpa(d, n);
 }

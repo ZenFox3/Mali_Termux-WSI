@@ -58,6 +58,7 @@ No root, no custom kernel, no modifications to the system partition.
 - [EGL](#egl)
 - [DRM](#drm)
 - [OpenCL](#opencl)
+- [OpenVG](#openvg)
 - [VA-API driver](#va-api-driver)
 - [Roadmap](#roadmap)
 - [Notes from Arm engineers](#notes-from-arm-engineers)
@@ -77,6 +78,7 @@ No root, no custom kernel, no modifications to the system partition.
 | GLES | `API/GLES` | `libGLESv2.so.2` | GLES 1.x/2.0/3.x over the Mali blob, zero-copy AHB + DRI3 |
 | EGL | `API/EGL` | `libEGL.so.1` | EGL over the Mali blob: X11, XCB, Wayland, GBM, surfaceless; zero-copy AHB + DRI3 / linux-dmabuf |
 | OpenCL | `API/CL` | `libOpenCL.so` | Trampolines to the Mali OpenCL driver, no ICD loader |
+| OpenVG | `API/VG` | `libOpenVG.so.1` | OpenVG 1.1 subset over GLES 3.0: paths, strokes, gradients, VGU |
 
 Repository layout:
 
@@ -90,9 +92,10 @@ Repository layout:
     API/GL/WGL/        WGL layer, compiled into libGL.so.1
     API/EGL/GBM/       GBM over AHardwareBuffer
     API/CL/  OpenCL shim (trampolines to the Mali driver)
+    API/VG/            OpenVG + VGU shim over GLES 3.0
     API/drm/           Kernel-less DRM/KMS emulation
     API/dri/           VA-API driver (MediaCodec backend)
-    src/               Bundled third-party code (libtess2, GLFW headers, bcdec)
+    src/               Bundled third-party code (libtess2, GLFW headers, bcdec, OpenVG headers)
     makefile           Build orchestration
 
 ## Notes
@@ -102,7 +105,7 @@ When using X11 with `-glamor` (`termux-x11 ... -glamor`), run GL/GLES apps with 
 ## Building
 
     make               # build everything into build/
-    make vulkan        # or: glfw, glu, glut, gles, gles1, drm, dri, egl, gl, cl
+    make vulkan        # or: glfw, glu, glut, gles, gles1, drm, dri, egl, gl, cl, vg, vginfo
     make clean
 
 Run an application against the freshly built libraries:
@@ -890,6 +893,205 @@ another driver path:
   involved, only the Mali platform is visible.
 - Supported OpenCL version and extensions are whatever the driver reports.
 
+## OpenVG
+
+Path: `API/VG`
+
+An OpenVG 1.1 implementation (`libOpenVG.so.1`, VGU included) on top of
+GLES 3.0. Every `vg*` call is translated to GL: paths are flattened on the
+CPU, filled through libtess2 and stroked as triangles, paint and image
+drawing run in a fragment shader, and masks live in an R8 texture. It runs
+on whatever GLES library is loaded, including the `libGLESv2.so.2` and
+`libEGL.so.1` built by this repository.
+
+### Layout
+
+- `Scripts/libOpenVG_shim.c` – context, state, paint, paths, flattening,
+  fill and stroke; it includes the files below (one translation unit)
+- `Scripts/vg_images.inc` – images, pixel transfer, pattern paint
+- `Scripts/vg_mask.inc` – masking and mask layers
+- `Scripts/vg_filters.inc` – image filters
+- `Scripts/vg_pathops.inc` – path length, point along path, transform,
+  interpolate, bounds
+- `Scripts/vg_glyphs.inc` – fonts and glyphs
+- `Scripts/libvgu_shim.c` – VGU (shapes and warp matrices)
+- `include/VG/` – Khronos headers (`openvg.h`, `vgu.h`, `vgplatform.h`) and
+  `vgshim.h` with the shim-specific calls
+- `Tools/vginfo.c` – reporting tool (not part of the library)
+- `Tools/vgtest.c` – headless EGL self-test suite (not part of the library)
+- `src/libtess2/` (repo root) – bundled libtess2, shared with GLU
+
+### Dependencies
+
+    pkg install clang make
+
+The EGL and GLES 3 headers come from the toolchain, as for the GLES and
+EGL libraries. libtess2 is bundled.
+
+### Build
+
+    make vg                # build/libOpenVG.so.1 (+ libOpenVG.so copy)
+    make vginfo            # bin/vginfo
+    make vgtest            # bin/vgtest
+    make vg VG_VERSION_STR=0.2.0
+
+`libOpenVG.so.1` links against `libGLESv2` and `libEGL` in `build/`. `vginfo`
+and `vgtest` are built into `bin/` with `-rpath` pointing to `../build`. The
+makefile stops with an error if `API/VG/Scripts/` has no sources. If a
+shader fails to compile or link, the shim prints the driver log to stderr.
+
+### Usage
+
+The shim does not create a surface. The application creates an EGL
+context (GLES 3.0) and makes it current, then initialises the library:
+
+    #include <VG/openvg.h>
+    #include <VG/vgshim.h>
+
+    vgCreateContextSH(width, height);   /* once, with the context current */
+    /* ... vg* calls ... */
+    vgResizeSurfaceSH(w, h);            /* after the surface is resized */
+    vgDestroyContextSH();
+
+Link with `-lOpenVG`. `vginfo` prints the OpenVG and EGL info:
+
+    ./bin/vginfo           # info
+    ./bin/vginfo -q        # quiet exit check
+
+`vgtest` runs a headless self-test (EGL pbuffer): fill, stroke with caps,
+dashes, linear and radial gradients, images, pattern paint, masking, alpha
+blending, path queries, an image filter and glyphs:
+
+    ./bin/vgtest
+
+The exit code is 0 on success and 2 if a test fails.
+
+### Strings and version
+
+| Query | Value |
+|---|---|
+| `VG_VENDOR` | `GL_VENDOR` of the current context (EGL vendor if GL returns none) |
+| `VG_RENDERER` | `GL_RENDERER` of the current context |
+| `VG_VERSION` | `1.1` |
+| `VG_EXTENSIONS` | empty |
+
+The shim's own version is `vgShimVersionSH()` (default `0.1.0`, set with
+`VG_VERSION_STR`). The strings are read once, in `vgCreateContextSH`.
+
+### How it works
+
+- **Handles:** every object (`VGPath`, `VGPaint`, `VGImage`, `VGMaskLayer`,
+  `VGFont`) is 32-bit in `openvg.h`, so objects are kept in a handle table
+  and the application only sees indices. An invalid handle raises
+  `VG_BAD_HANDLE_ERROR`.
+- **Matrices:** five 3x3 matrices, selected through `VG_MATRIX_MODE`. The
+  path, image and glyph matrices go to the vertex shader (the image matrix
+  may be projective, so `vguComputeWarp*` results work); the two paint
+  matrices are inverted on the CPU and map surface geometry to paint
+  space. The other matrices are forced to affine.
+- **Paths:** segments and coordinates are stored as floats (`scale` and
+  `bias` are applied when data is appended, for all four datatypes).
+  Flattening handles every segment type: absolute and relative, `H`/`V`,
+  smooth quads and cubics, and the four arc types (converted from the
+  endpoint form). Curve and arc subdivision depends on the matrix scale
+  (about 0.1 px tolerance).
+- **Fill:** contours go to libtess2 with the current fill rule and are
+  drawn as indexed triangles.
+- **Stroke:** the stroke geometry is built in user space (segments, joins,
+  caps) and transformed by the path matrix, so non-uniform scales deform
+  the pen as the specification requires. Joins: miter (with miter limit),
+  round, bevel. Caps: butt, round, square. Zero-length subpaths get round
+  and square caps.
+- **Dashing:** applied after flattening, with phase and
+  `VG_STROKE_DASH_PHASE_RESET`. An odd trailing dash entry is ignored.
+- **No double blending:** if the surface has a stencil buffer, each stroke
+  is drawn through a stencil test so overlapping pieces blend once.
+  Without stencil bits, translucent strokes can darken where pieces
+  overlap.
+- **Alpha:** the shader outputs premultiplied colour, so the drawing
+  surface holds premultiplied alpha (what EGL window surfaces expect).
+  `vgReadPixels` and `vgGetPixels` convert back to straight alpha.
+- **Blend modes:** `SRC`, `SRC_OVER`, `DST_OVER`, `SRC_IN`, `DST_IN`,
+  `SCREEN` and `ADDITIVE` map to GL blend functions. `MULTIPLY` is exact
+  for an opaque destination. `DARKEN` and `LIGHTEN` behave like
+  `SRC_OVER`.
+- **Paint:** solid colour, linear and radial gradients, with pad, repeat
+  and reflect spread, premultiplied ramps, a focal point (clamped inside
+  the circle) and up to 16 stops. Missing end stops are added and invalid
+  stops are dropped, as the specification describes. Pattern paint samples
+  an image with fill, pad, repeat or reflect tiling.
+- **Images:** RGBA8 textures holding straight alpha; child images share
+  the parent's texture. Supported formats: the 8888 family (RGBX, RGBA,
+  RGBA premultiplied, in RGBA, ARGB, BGRA and ABGR orders), 565, 5551,
+  4444, L_8 and A_8, for both the "s" and "l" variants. Reads and writes
+  clip to the image. `VG_IMAGE_MODE` normal and multiply are supported.
+- **Pixel operations:** `vgSetPixels`, `vgWritePixels` and `vgCopyPixels`
+  draw without blending or masking; scissoring applies.
+- **Masking:** an R8 texture the size of the surface, multiplied into
+  every draw while `VG_MASKING` is on. `vgMask`, `vgRenderToMask` (path
+  coverage is rendered to a second texture and combined) and mask layers
+  support all six operations. The mask is reset when the surface is
+  resized.
+- **Filters:** `vgColorMatrix`, `vgConvolve`, `vgSeparableConvolve`,
+  `vgGaussianBlur`, `vgLookup` and `vgLookupSingle` run on the CPU in
+  floating point, honouring `VG_FILTER_CHANNEL_MASK`,
+  `VG_FILTER_FORMAT_PREMULTIPLIED` and the four tiling modes.
+- **Glyphs:** path glyphs are copied from the path, image glyphs from the
+  image. Drawing uses the glyph matrix and `VG_GLYPH_ORIGIN`, and advances
+  the origin by the escapement.
+- **Path operations:** `vgPathLength` and `vgPointAlongPath` measure the
+  flattened path; `vgTransformPath` turns every segment into an absolute
+  one (arcs become cubics) and applies the path matrix;
+  `vgInterpolatePath` replaces the destination path.
+- **Scissoring:** `VG_SCISSORING` and `VG_SCISSOR_RECTS` (up to 32
+  rectangles) are applied with one pass per rectangle. `vgClear` and the
+  image calls follow them.
+- **GL state:** drawing uses the shim's own VAO, program and buffers. The
+  previous VAO and active texture unit are restored; the current program,
+  the array and element buffer bindings and the textures bound to units 0
+  to 2 are not. Blending, the scissor test and (for strokes) the stencil
+  test are enabled as needed.
+
+### Supported API
+
+| Area | Calls |
+|---|---|
+| Context | `vgCreateContextSH`, `vgDestroyContextSH`, `vgResizeSurfaceSH`, `vgGetError`, `vgGetString`, `vgHardwareQuery`, `vgFlush`, `vgFinish`, `vgClear` |
+| State | `vgSet{i,f,iv,fv}`, `vgGet{i,f,iv,fv}`, `vgGetVectorSize` |
+| Matrices | `vgLoadIdentity`, `vgLoadMatrix`, `vgGetMatrix`, `vgMultMatrix`, `vgTranslate`, `vgScale`, `vgShear`, `vgRotate` |
+| Paths | `vgCreatePath`, `vgDestroyPath`, `vgClearPath`, `vgAppendPath`, `vgAppendPathData`, `vgModifyPathCoords`, `vgTransformPath`, `vgInterpolatePath`, `vgPathLength`, `vgPointAlongPath`, `vgPathBounds`, `vgPathTransformedBounds`, `vgDrawPath`, `vgGetPathCapabilities`, `vgRemovePathCapabilities` |
+| Paint | `vgCreatePaint`, `vgDestroyPaint`, `vgSetPaint`, `vgGetPaint`, `vgSetColor`, `vgGetColor`, `vgPaintPattern` |
+| Parameters | `vgSetParameter{i,f,iv,fv}`, `vgGetParameter{i,f,iv,fv}`, `vgGetParameterVectorSize` |
+| Images | `vgCreateImage`, `vgDestroyImage`, `vgClearImage`, `vgImageSubData`, `vgGetImageSubData`, `vgChildImage`, `vgGetParent`, `vgCopyImage`, `vgDrawImage` |
+| Pixels | `vgSetPixels`, `vgWritePixels`, `vgGetPixels`, `vgReadPixels`, `vgCopyPixels` |
+| Masking | `vgMask`, `vgRenderToMask`, `vgCreateMaskLayer`, `vgDestroyMaskLayer`, `vgFillMaskLayer`, `vgCopyMask` |
+| Filters | `vgColorMatrix`, `vgConvolve`, `vgSeparableConvolve`, `vgGaussianBlur`, `vgLookup`, `vgLookupSingle` |
+| Fonts | `vgCreateFont`, `vgDestroyFont`, `vgSetGlyphToPath`, `vgSetGlyphToImage`, `vgClearGlyph`, `vgDrawGlyph`, `vgDrawGlyphs` |
+| VGU | `vguLine`, `vguPolygon`, `vguRect`, `vguRoundRect`, `vguEllipse`, `vguArc`, `vguComputeWarpQuadToSquare`, `vguComputeWarpSquareToQuad`, `vguComputeWarpQuadToQuad` |
+
+### Limitations
+
+- Image formats `BW_1`, `A_1` and `A_4` are not supported
+  (`VG_UNSUPPORTED_IMAGE_FORMAT_ERROR`). Linear and sRGB variants of a
+  format are stored identically; no gamma conversion is done, also in the
+  filters (`VG_FILTER_FORMAT_LINEAR` has no effect).
+- `VG_DRAW_IMAGE_STENCIL` draws like the normal mode. Colour transforms,
+  rendering quality and the pixel layout state are stored and returned by
+  the getters, but have no effect. There is no anti-aliasing.
+- Path capabilities are not enforced.
+- Only the float, `S_8`, `S_16` and `S_32` standard path datatypes exist.
+- The shim uses the stencil buffer of the current framebuffer for strokes
+  and clears it for each stroke; applications that rely on their own
+  stencil contents must not mix them with `vgDrawPath(VG_STROKE_PATH)`.
+- Overlapping scissor rectangles draw twice in the overlap.
+- Dashed closed subpaths are split at the start point, so the first and
+  last dash are not joined.
+- Miter limits are checked in user space, not after the matrix.
+- Filters, image copies and `vgGetPixels` read back through the CPU, so
+  they are slow on large images.
+- One context per process.
+
+
 ## Roadmap
 
 - fixing issues on blender crashing without clue
@@ -897,6 +1099,7 @@ another driver path:
   today (see the OpenGL limitations)
 - and much more!
 - hook ASTC → BCn into the upload path (optional per-texture block cache)
+- OpenVG: `BW_1`/`A_1`/`A_4` formats, gamma-correct filters, `DARKEN`/`LIGHTEN` blending, anti-aliasing
 
 ## Notes from Arm engineers
 
@@ -1372,7 +1575,9 @@ VA-API applications (mpv, ffmpeg, ...) use the phone's hardware decoder.
 ## Third-party code
 
 - `src/libtess2` – libtess2, SGI Free Software License B (see
-  `src/libtess2/LICENSE.txt`).
+  `src/libtess2/LICENSE.txt`). Used by GLU and OpenVG.
+- `src/OpenVG-Registry` – Khronos OpenVG headers (1.0.1 and 1.1), copied to
+  `API/VG/include/VG`. See the license notice in the headers.
 - `src/glfw` – GLFW headers, zlib/libpng license (see
   `src/glfw/LICENSE.md`).
 - `src/bcdec` – [bcdec](https://github.com/iOrange/bcdec) by iOrange, BC1-BC7
