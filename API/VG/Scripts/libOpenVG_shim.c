@@ -17,6 +17,8 @@
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <VG/openvg.h>
+#define VG_VGEXT_PROTOTYPES 1
+#include <VG/vgext.h>
 #include "tesselator.h"   /* libtess2 */
 #include <VG/vgshim.h>
 
@@ -31,6 +33,9 @@
 #define GI_BASE     0x1100    /* stored-only integer params live in 0x1100..0x11FF */
 #define MAXKERNEL   64
 #define MAXSIGMA    16.f
+#define MAXAVGDIM   256.f     /* VG_KHR_iterative_average_blur limits */
+#define MAXAVGITER  16
+#define AVGRES      (1.f/16.f)
 
 enum { K_PATH = 1, K_PAINT = 2, K_IMAGE = 3, K_MASK = 4, K_FONT = 5 };
 
@@ -81,6 +86,13 @@ typedef struct { VGuint idx; int kind; SHPath *path; SHImage *img; float origin[
 typedef struct { SHGlyph *g; int n, cap; } SHFont;
 
 typedef struct {
+    GLint M, PI, vp, ptype, col, lin, rad, rr, ns, so, sc, spread, pre;
+    GLint pat, poff, psz, ptex, tiling, tilefill;
+    GLint imode, img, ioff, itex, masking, mask, surf;
+    GLint bmode, dsttex;
+} ULoc;
+
+typedef struct {
     VGErrorCode err;
     int mode;                          /* 0..4, NOT the 0x14xx enum */
     VGfloat m[NMATRICES][9];
@@ -94,9 +106,9 @@ typedef struct {
     VGfloat gorigin[2];
     VGPaint fill_paint, stroke_paint;
     GLuint prog, vbo, ibo, vao, fbo;
-    GLint u_M, u_PI, u_vp, u_ptype, u_col, u_lin, u_rad, u_rr, u_ns, u_so, u_sc, u_spread, u_pre;
-    GLint u_pat, u_poff, u_psz, u_ptex, u_tiling, u_tilefill;
-    GLint u_imode, u_img, u_ioff, u_itex, u_masking, u_mask, u_surf;
+    ULoc u, ul[2];                      /* u = locations of the program in use; ul[0] normal, ul[1] advanced blending */
+    GLuint aprog, dst_tex;              /* advanced-blending program, destination snapshot */
+    int adv_state, adv_fetch;           /* 0 unknown, 1 ready, -1 unavailable; fetch = GL_ARM_shader_framebuffer_fetch */
     GLuint mprog, mask_tex[2], mask_fbo[2];
     GLint um_vp, um_src, um_off, um_inv, um_chan;
     int max_tex, stencil_bits;
@@ -122,8 +134,7 @@ static const char *VS =
 
 /* Output is premultiplied alpha (blend funcs assume it). ptype: 0 solid, 1 linear, 2 radial, 3 pattern.
  * imode: 0 path, 1 image, 2 image * paint. */
-static const char *FS =
- "#version 300 es\n"
+static const char *FS_BODY =
  "precision highp float;\n"
  "uniform int ptype; uniform vec4 col; uniform vec4 lin; uniform vec4 rad; uniform float rr;\n"
  "uniform int ns; uniform float so[16]; uniform vec4 sc[16]; uniform int spread; uniform int pre;\n"
@@ -164,12 +175,67 @@ static const char *FS =
  "  if(pre==1) c.rgb/=max(c.a,1e-5);\n"
  "  return c;\n"
  "}\n"
+
+ "#ifdef ADV\n"
+ "uniform int bmode;\n"
+ "#ifdef DSTTEX\n"
+ "uniform sampler2D dsttex;\n"
+ "#define DSTC texelFetch(dsttex, ivec2(gl_FragCoord.xy), 0)\n"
+ "#else\n"
+ "#define DSTC gl_LastFragColorARM\n"
+ "#endif\n"
+ "float dv(float a,float b){ return b>0.?a/b:0.; }\n"
+ "float adv1(float cs,float cd,float sa,float da,int m){\n"
+ "  float k=cs*(1.-da)+cd*(1.-sa);\n"
+ "  if(m==0x2005) return cs*cd+k;\n"
+ "  if(m==0x2007) return min(cs+cd*(1.-sa),cd+cs*(1.-da));\n"
+ "  if(m==0x2008) return max(cs+cd*(1.-sa),cd+cs*(1.-da));\n"
+ "  if(m==0x2010) return (2.*cd<da)?2.*cs*cd+k:sa*da-2.*(da-cd)*(sa-cs)+k;\n"
+ "  if(m==0x2011) return (2.*cs<sa)?2.*cs*cd+k:sa*da-2.*(da-cd)*(sa-cs)+k;\n"
+ "  if(m==0x2012){ float q=dv(cd,da);\n"
+ "    if(2.*cs<sa) return cd*(sa-(1.-q)*(2.*cs-sa))+k;\n"
+ "    if(8.*cd<=da) return cd*(sa-(1.-q)*(2.*cs-sa)*(3.-8.*q))+k;\n"
+ "    return cd*sa+(sqrt(q)*da-cd)*(2.*cs-sa)+k; }\n"
+ "  if(m==0x2013){ float q=dv(cd,da);\n"
+ "    if(2.*cs<sa) return cd*sa+cd*(1.-q)*(2.*cs-sa)+k;\n"
+ "    if(4.*cd<=da) return cd*sa+cd*((16.*q-12.)*q+3.)*(2.*cs-sa)+k;\n"
+ "    return cd*sa+(sqrt(q)*da-cd)*(2.*cs-sa)+k; }\n"
+ "  if(m==0x2014){ if(cs<sa) return min(sa*da,cd*sa/(1.-cs/sa))+k; return sa*da+k; }\n"
+ "  if(m==0x2015){ if(cs>0.) return sa*da-min(sa*da,sa*(sa*(da-cd)/cs))+k; return k; }\n"
+ "  if(m==0x2016) return cs+cd-2.*min(cs*da,cd*sa);\n"
+ "  if(m==0x2017) return max(cd-cs,0.);\n"
+ "  if(m==0x2018) return (1.-sa)*cd+sa*(1.-cd);\n"
+ "  if(m==0x2019) return cs*da+cd*sa-2.*cs*cd+k;\n"
+ "  if(m==0x201a) return (cs*da+cd*sa<=sa*da)?cs+cd:sa*da+k;\n"
+ "  if(m==0x201b) return (cs*da+cd*sa>sa*da)?cs+cd-sa*da:k;\n"
+ "  if(m==0x201c){\n"
+ "    if(2.*cs<sa){ if(cs>0.) return sa*da-min(sa*da,sa*(sa*(da-cd)/(2.*cs)))+k; return k; }\n"
+ "    if(cs<sa) return min(sa*da,cd*sa/(2.*(1.-cs/sa)))+k;\n"
+ "    return sa*da+k; }\n"
+ "  if(m==0x201d){ float t=2.*cs*da+cd*sa; if(t>2.*sa*da) return sa*da+k; if(t>sa*da) return t-sa*da+k; return k; }\n"
+ "  if(m==0x201e){\n"
+ "    if(2.*cs*da-cd*sa>sa*da){ if(2.*cs<sa) return k; return 2.*cs*da-sa*da+k; }\n"
+ "    if(2.*cs*da<cd*sa) return 2.*cs*da+k;\n"
+ "    return cd*sa+k; }\n"
+ "  if(m==0x201f) return (cs*da+cd*sa<sa*da)?k:sa*da+k;\n"
+ "  return cs+cd*(1.-sa);\n"
+ "}\n"
+ "vec4 advblend(vec4 s,vec4 d){\n"
+ "  float sa=s.a, da=d.a; float ao=sa+da-sa*da; vec3 r;\n"
+ "  for(int i=0;i<3;i++) r[i]=clamp(adv1(s[i],d[i],sa,da,bmode),0.,ao);\n"
+ "  return vec4(r,ao);\n"
+ "}\n"
+ "#endif\n"
  "void main(){\n"
  "  vec4 c=paintColor();\n"
  "  if(imode>0){ vec4 tc=texture(img,(ioff+vuser)/itex); c=(imode==2)?tc*c:tc; }\n"
  "  vec4 r=vec4(c.rgb*c.a,c.a);\n"
  "  if(masking==1) r*=texture(mask,gl_FragCoord.xy/surf).r;\n"
+ "#ifdef ADV\n"
+ "  o=advblend(r,DSTC);\n"
+ "#else\n"
  "  o=r;\n"
+ "#endif\n"
  "}\n";
 
 /* mask combine: writes the source value (alpha or red) to all channels */
@@ -184,27 +250,45 @@ static const char *MFS =
  "in vec2 f; out vec4 o;\n"
  "void main(){ vec4 t=texture(src,(f-off)*inv); float v=(chan==1)?t.a:t.r; o=vec4(v); }\n";
 
-static GLuint mk(GLenum t, const char *src){
-    GLuint x = glCreateShader(t); glShaderSource(x, 1, &src, 0); glCompileShader(x);
-    GLint ok = 0; glGetShaderiv(x, GL_COMPILE_STATUS, &ok);
-    if(!ok){ char log[1024]; log[0] = 0; glGetShaderInfoLog(x, sizeof log, NULL, log);
-             fprintf(stderr, "libOpenVG: shader compile failed:\n%s\n", log); }
+static GLuint mk(GLenum t, int n, const char **src, int *ok){
+    GLuint x = glCreateShader(t); glShaderSource(x, n, src, 0); glCompileShader(x);
+    GLint st = 0; glGetShaderiv(x, GL_COMPILE_STATUS, &st);
+    if(!st){ char log[1024]; log[0] = 0; glGetShaderInfoLog(x, sizeof log, NULL, log);
+             fprintf(stderr, "libOpenVG: shader compile failed:\n%s\n", log); if(ok) *ok = 0; }
     return x;
 }
-static GLuint mk_prog(const char *vs, const char *fs){
-    GLuint v = mk(GL_VERTEX_SHADER, vs), f = mk(GL_FRAGMENT_SHADER, fs), p = glCreateProgram();
+static GLuint mk_prog_n(const char *vs, int nfs, const char **fs, int *ok){
+    int good = 1;
+    GLuint v = mk(GL_VERTEX_SHADER, 1, &vs, &good), f = mk(GL_FRAGMENT_SHADER, nfs, fs, &good), p = glCreateProgram();
     glAttachShader(p, v); glAttachShader(p, f); glLinkProgram(p);
-    GLint ok = 0; glGetProgramiv(p, GL_LINK_STATUS, &ok);
-    if(!ok){ char log[1024]; log[0] = 0; glGetProgramInfoLog(p, sizeof log, NULL, log);
-             fprintf(stderr, "libOpenVG: program link failed:\n%s\n", log); }
+    GLint st = 0; glGetProgramiv(p, GL_LINK_STATUS, &st);
+    if(!st){ char log[1024]; log[0] = 0; glGetProgramInfoLog(p, sizeof log, NULL, log);
+             fprintf(stderr, "libOpenVG: program link failed:\n%s\n", log); good = 0; }
     glDeleteShader(v); glDeleteShader(f);
+    if(ok) *ok = good;
     return p;
+}
+static GLuint mk_prog(const char *vs, const char *fs){ return mk_prog_n(vs, 1, &fs, NULL); }
+static void load_uloc(ULoc *u, GLuint p){
+#define U(n) glGetUniformLocation(p, n)
+    u->M = U("M"); u->PI = U("PI"); u->vp = U("vp"); u->ptype = U("ptype");
+    u->col = U("col"); u->lin = U("lin"); u->rad = U("rad"); u->rr = U("rr");
+    u->ns = U("ns"); u->so = U("so"); u->sc = U("sc"); u->spread = U("spread"); u->pre = U("pre");
+    u->pat = U("pat"); u->poff = U("poff"); u->psz = U("psz"); u->ptex = U("ptex");
+    u->tiling = U("tiling"); u->tilefill = U("tilefill");
+    u->imode = U("imode"); u->img = U("img"); u->ioff = U("ioff"); u->itex = U("itex");
+    u->masking = U("masking"); u->mask = U("mask"); u->surf = U("surf");
+    u->bmode = U("bmode"); u->dsttex = U("dsttex");
+#undef U
 }
 static void ident(VGfloat *m){ memset(m, 0, 36); m[0] = m[4] = m[8] = 1; }
 
 /* ================= context ================= */
 static void mask_create(void);
 static void mask_destroy(void);
+static int  adv_ready(void);
+static void adv_copy_dst(void);
+static void adv_destroy(void);
 
 SHAPI VGboolean vgCreateContextSH(VGint w, VGint h){
     if(C) return VG_TRUE;
@@ -231,18 +315,11 @@ SHAPI VGboolean vgCreateContextSH(VGint w, VGint h){
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &C->max_tex);
     if(C->max_tex < 64) C->max_tex = 2048;
 
-    C->prog = mk_prog(VS, FS);
-#define U(n) glGetUniformLocation(C->prog, n)
-    C->u_M = U("M"); C->u_PI = U("PI"); C->u_vp = U("vp"); C->u_ptype = U("ptype");
-    C->u_col = U("col"); C->u_lin = U("lin"); C->u_rad = U("rad"); C->u_rr = U("rr");
-    C->u_ns = U("ns"); C->u_so = U("so"); C->u_sc = U("sc"); C->u_spread = U("spread"); C->u_pre = U("pre");
-    C->u_pat = U("pat"); C->u_poff = U("poff"); C->u_psz = U("psz"); C->u_ptex = U("ptex");
-    C->u_tiling = U("tiling"); C->u_tilefill = U("tilefill");
-    C->u_imode = U("imode"); C->u_img = U("img"); C->u_ioff = U("ioff"); C->u_itex = U("itex");
-    C->u_masking = U("masking"); C->u_mask = U("mask"); C->u_surf = U("surf");
-#undef U
+    { const char *fsp[2] = { "#version 300 es\n", FS_BODY };
+      C->prog = mk_prog_n(VS, 2, fsp, NULL); }
+    load_uloc(&C->ul[0], C->prog); C->u = C->ul[0];
     glUseProgram(C->prog);
-    glUniform1i(C->u_pat, 0); glUniform1i(C->u_img, 1); glUniform1i(C->u_mask, 2);   /* texture units */
+    glUniform1i(C->u.pat, 0); glUniform1i(C->u.img, 1); glUniform1i(C->u.mask, 2);   /* texture units */
 
     C->mprog = mk_prog(MVS, MFS);
     C->um_vp = glGetUniformLocation(C->mprog, "vp"); C->um_src = glGetUniformLocation(C->mprog, "src");
@@ -258,7 +335,7 @@ SHAPI VGboolean vgCreateContextSH(VGint w, VGint h){
 }
 SHAPI void vgDestroyContextSH(void){
     if(!C) return;
-    mask_destroy();
+    mask_destroy(); adv_destroy();
     glDeleteProgram(C->prog); glDeleteProgram(C->mprog);
     glDeleteBuffers(1, &C->vbo); glDeleteBuffers(1, &C->ibo);
     glDeleteVertexArrays(1, &C->vao); glDeleteFramebuffers(1, &C->fbo);
@@ -268,6 +345,7 @@ SHAPI void vgResizeSurfaceSH(VGint w, VGint h){
     if(!C) return;
     C->w = w; C->h = h; glViewport(0, 0, w, h);
     mask_destroy(); mask_create();                   /* the drawing mask is reset to "all pass" */
+    if(C->dst_tex){ glDeleteTextures(1, &C->dst_tex); C->dst_tex = 0; }
 }
 
 SHAPI const VGubyte *vgGetString(VGStringID name){
@@ -275,7 +353,7 @@ SHAPI const VGubyte *vgGetString(VGStringID name){
     case VG_VENDOR:     return (const VGubyte*)sh_vendor;
     case VG_RENDERER:   return (const VGubyte*)sh_renderer;
     case VG_VERSION:    return (const VGubyte*)"1.1";
-    case VG_EXTENSIONS: return (const VGubyte*)"";
+    case VG_EXTENSIONS: return (const VGubyte*)"VG_KHR_EGL_image VG_KHR_iterative_average_blur VG_KHR_advanced_blending";
     default: seterr(VG_ILLEGAL_ARGUMENT_ERROR); return NULL;
     }
 }
@@ -356,6 +434,9 @@ static int st_get(VGParamType t, VGfloat *o){
     case VG_MAX_IMAGE_BYTES:     o[0] = (float)C->max_tex * (float)C->max_tex * 4.f; return 1;
     case VG_MAX_KERNEL_SIZE: case VG_MAX_SEPARABLE_KERNEL_SIZE: o[0] = (float)MAXKERNEL; return 1;
     case VG_MAX_GAUSSIAN_STD_DEVIATION: o[0] = MAXSIGMA; return 1;
+    case VG_MAX_AVERAGE_BLUR_DIMENSION_KHR: o[0] = MAXAVGDIM; return 1;
+    case VG_AVERAGE_BLUR_DIMENSION_RESOLUTION_KHR: o[0] = AVGRES; return 1;
+    case VG_MAX_AVERAGE_BLUR_ITERATIONS_KHR: o[0] = (float)MAXAVGITER; return 1;
     default:
         if((int)t >= GI_BASE && (int)t < GI_BASE + 256){ o[0] = (float)C->gi[(int)t - GI_BASE]; return 1; }
         return -1;
@@ -410,7 +491,8 @@ static void st_set(VGParamType t, VGint n, const VGfloat *v){
         if(n != 2){ seterr(VG_ILLEGAL_ARGUMENT_ERROR); return; }
         C->gorigin[0] = v[0]; C->gorigin[1] = v[1]; return;
     case VG_BLEND_MODE:
-        if(n != 1 || v[0] < VG_BLEND_SRC || v[0] > VG_BLEND_ADDITIVE){ seterr(VG_ILLEGAL_ARGUMENT_ERROR); return; }
+        if(n != 1 || v[0] < VG_BLEND_SRC || (v[0] > VG_BLEND_ADDITIVE && (v[0] < VG_BLEND_OVERLAY_KHR || v[0] > VG_BLEND_XOR_KHR))){
+            seterr(VG_ILLEGAL_ARGUMENT_ERROR); return; }
         C->gi[VG_BLEND_MODE - GI_BASE] = (int)v[0]; return;
     case VG_IMAGE_MODE:
         if(n != 1 || v[0] < VG_DRAW_IMAGE_NORMAL || v[0] > VG_DRAW_IMAGE_STENCIL){ seterr(VG_ILLEGAL_ARGUMENT_ERROR); return; }
@@ -421,6 +503,7 @@ static void st_set(VGParamType t, VGint n, const VGfloat *v){
     case VG_MAX_SCISSOR_RECTS: case VG_MAX_DASH_COUNT: case VG_MAX_COLOR_RAMP_STOPS: case VG_MAX_FLOAT:
     case VG_MAX_IMAGE_WIDTH: case VG_MAX_IMAGE_HEIGHT: case VG_MAX_IMAGE_PIXELS: case VG_MAX_IMAGE_BYTES:
     case VG_MAX_KERNEL_SIZE: case VG_MAX_SEPARABLE_KERNEL_SIZE: case VG_MAX_GAUSSIAN_STD_DEVIATION:
+    case VG_MAX_AVERAGE_BLUR_DIMENSION_KHR: case VG_AVERAGE_BLUR_DIMENSION_RESOLUTION_KHR: case VG_MAX_AVERAGE_BLUR_ITERATIONS_KHR:
         seterr(VG_ILLEGAL_ARGUMENT_ERROR); return;
     default:
         if((int)t >= GI_BASE && (int)t < GI_BASE + 256 && n == 1){ C->gi[(int)t - GI_BASE] = (int)v[0]; return; }
@@ -1088,24 +1171,24 @@ static void tex_filter(void){        /* filtering for the texture bound on the a
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
 }
 
-static void bind_solid(const float *c){ glUniform1i(C->u_ptype, 0); glUniform4fv(C->u_col, 1, c); }
+static void bind_solid(const float *c){ glUniform1i(C->u.ptype, 0); glUniform4fv(C->u.col, 1, c); }
 
 static void bind_paint(VGPaint h, int mi){
     SHPaint *p = h_get(h, K_PAINT);
     static const float black[4] = {0, 0, 0, 1}, white[4] = {1, 1, 1, 1};
     VGfloat inv[9]; inv3(C->m[mi], inv);
-    glUniformMatrix3fv(C->u_PI, 1, GL_FALSE, inv);
+    glUniformMatrix3fv(C->u.PI, 1, GL_FALSE, inv);
     if(g_to_mask){ bind_solid(white); return; }
     if(p && p->type == VG_PAINT_TYPE_PATTERN){
         SHImage *im = h_get(p->pattern, K_IMAGE);
         if(im){
             glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, im->t->id); tex_filter();
-            glUniform1i(C->u_ptype, 3);
-            glUniform2f(C->u_poff, (float)im->x, (float)im->y);
-            glUniform2f(C->u_psz, (float)im->w, (float)im->h);
-            glUniform2f(C->u_ptex, (float)im->t->w, (float)im->t->h);
-            glUniform1i(C->u_tiling, p->tiling - VG_TILE_FILL);
-            glUniform4fv(C->u_tilefill, 1, C->tile);
+            glUniform1i(C->u.ptype, 3);
+            glUniform2f(C->u.poff, (float)im->x, (float)im->y);
+            glUniform2f(C->u.psz, (float)im->w, (float)im->h);
+            glUniform2f(C->u.ptex, (float)im->t->w, (float)im->t->h);
+            glUniform1i(C->u.tiling, p->tiling - VG_TILE_FILL);
+            glUniform4fv(C->u.tilefill, 1, C->tile);
             return;
         }
     }
@@ -1113,18 +1196,18 @@ static void bind_paint(VGPaint h, int mi){
         bind_solid(p ? p->color : black);
         return;
     }
-    glUniform1i(C->u_ptype, p->type == VG_PAINT_TYPE_LINEAR_GRADIENT ? 1 : 2);
-    glUniform4fv(C->u_lin, 1, p->lin);
+    glUniform1i(C->u.ptype, p->type == VG_PAINT_TYPE_LINEAR_GRADIENT ? 1 : 2);
+    glUniform4fv(C->u.lin, 1, p->lin);
     float cx = p->rad[0], cy = p->rad[1], fx = p->rad[2], fy = p->rad[3], r = p->rad[4];
     float dx = fx - cx, dy = fy - cy, dist = hypotf(dx, dy);
     if(dist > 0.999f * r && dist > 0){ float k = 0.999f * r / dist; fx = cx + dx*k; fy = cy + dy*k; }
-    glUniform4f(C->u_rad, cx, cy, fx, fy);
-    glUniform1f(C->u_rr, r);
-    glUniform1i(C->u_ns, p->ns);
-    glUniform1fv(C->u_so, p->ns, p->so);
-    glUniform4fv(C->u_sc, p->ns, &p->sc[0][0]);
-    glUniform1i(C->u_spread, p->spread);
-    glUniform1i(C->u_pre, p->pre);
+    glUniform4f(C->u.rad, cx, cy, fx, fy);
+    glUniform1f(C->u.rr, r);
+    glUniform1i(C->u.ns, p->ns);
+    glUniform1fv(C->u.so, p->ns, p->so);
+    glUniform4fv(C->u.sc, p->ns, &p->sc[0][0]);
+    glUniform1i(C->u.spread, p->spread);
+    glUniform1i(C->u.pre, p->pre);
 }
 
 static void do_fill(Flat *f){
@@ -1200,8 +1283,13 @@ static void do_stroke(Flat *f, float scale){
     free(o.p);
 }
 
-/* Blend modes assume premultiplied output. MULTIPLY is exact for an opaque destination;
- * DARKEN and LIGHTEN fall back to SRC_OVER. */
+/* Blend modes assume premultiplied output. Modes that GL can express are fixed-function; the others
+ * (MULTIPLY, DARKEN, LIGHTEN and the KHR_advanced_blending separable modes) use the advanced program,
+ * which reads the destination (framebuffer fetch on Mali, a snapshot texture elsewhere). */
+static int blend_needs_shader(int m){
+    return m == VG_BLEND_MULTIPLY || m == VG_BLEND_DARKEN || m == VG_BLEND_LIGHTEN ||
+           (m >= VG_BLEND_OVERLAY_KHR && m <= VG_BLEND_HARDMIX_KHR);
+}
 static void apply_blend(void){
     glEnable(GL_BLEND);
     switch(C->gi[VG_BLEND_MODE - GI_BASE]){
@@ -1209,24 +1297,37 @@ static void apply_blend(void){
     case VG_BLEND_DST_OVER: glBlendFunc(GL_ONE_MINUS_DST_ALPHA, GL_ONE); break;
     case VG_BLEND_SRC_IN:   glBlendFunc(GL_DST_ALPHA, GL_ZERO); break;
     case VG_BLEND_DST_IN:   glBlendFunc(GL_ZERO, GL_SRC_ALPHA); break;
-    case VG_BLEND_MULTIPLY: glBlendFunc(GL_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA); break;
     case VG_BLEND_SCREEN:   glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_COLOR, GL_ONE, GL_ONE_MINUS_SRC_ALPHA); break;
     case VG_BLEND_ADDITIVE: glBlendFunc(GL_ONE, GL_ONE); break;
-    default:                glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA); break;
+    case VG_BLEND_CLEAR_KHR:    glBlendFunc(GL_ZERO, GL_ZERO); break;
+    case VG_BLEND_DST_KHR:      glBlendFunc(GL_ZERO, GL_ONE); break;
+    case VG_BLEND_SRC_OUT_KHR:  glBlendFunc(GL_ONE_MINUS_DST_ALPHA, GL_ZERO); break;
+    case VG_BLEND_DST_OUT_KHR:  glBlendFunc(GL_ZERO, GL_ONE_MINUS_SRC_ALPHA); break;
+    case VG_BLEND_SRC_ATOP_KHR: glBlendFunc(GL_DST_ALPHA, GL_ONE_MINUS_SRC_ALPHA); break;
+    case VG_BLEND_DST_ATOP_KHR: glBlendFunc(GL_ONE_MINUS_DST_ALPHA, GL_SRC_ALPHA); break;
+    case VG_BLEND_XOR_KHR:      glBlendFunc(GL_ONE_MINUS_DST_ALPHA, GL_ONE_MINUS_SRC_ALPHA); break;
+    default:                glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA); break;   /* SRC_OVER (and shader modes without a program) */
     }
 }
 
 static GLint g_vao, g_act;
 static void draw_begin(int blend, int masked){
+    int mode = C->gi[VG_BLEND_MODE - GI_BASE];
+    int adv = blend && !g_to_mask && blend_needs_shader(mode) && adv_ready();
     glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &g_vao); glGetIntegerv(GL_ACTIVE_TEXTURE, &g_act);
-    glBindVertexArray(C->vao); glUseProgram(C->prog);
-    glUniform2f(C->u_vp, (float)C->w, (float)C->h); glUniform2f(C->u_surf, (float)C->w, (float)C->h);
-    if(blend) apply_blend(); else glDisable(GL_BLEND);
+    C->u = C->ul[adv ? 1 : 0];
+    glBindVertexArray(C->vao); glUseProgram(adv ? C->aprog : C->prog);
+    glUniform2f(C->u.vp, (float)C->w, (float)C->h); glUniform2f(C->u.surf, (float)C->w, (float)C->h);
+    if(adv){
+        glDisable(GL_BLEND);
+        glUniform1i(C->u.bmode, mode);
+        if(!C->adv_fetch) adv_copy_dst();
+    } else if(blend) apply_blend(); else glDisable(GL_BLEND);
     if(masked && !g_to_mask && C->gi[VG_MASKING - GI_BASE]){
         glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, C->mask_tex[0]);
-        glUniform1i(C->u_masking, 1);
-    } else glUniform1i(C->u_masking, 0);
-    glUniform1i(C->u_imode, 0);
+        glUniform1i(C->u.masking, 1);
+    } else glUniform1i(C->u.masking, 0);
+    glUniform1i(C->u.imode, 0);
 }
 static void draw_end(void){ glActiveTexture((GLenum)g_act); glBindVertexArray((GLuint)g_vao); }
 
@@ -1239,7 +1340,7 @@ static void mat_mul(const VGfloat *a, const VGfloat *b, VGfloat *r){
 
 /* draw_begin() must have been called */
 static void path_draw_core(SHPath *p, VGbitfield mode, const VGfloat *M){
-    glUniformMatrix3fv(C->u_M, 1, GL_FALSE, M);
+    glUniformMatrix3fv(C->u.M, 1, GL_FALSE, M);
     float sc = mat_scale(M);
     Flat f; memset(&f, 0, sizeof f);
     flatten(p, sc, &f);
@@ -1280,3 +1381,4 @@ SHAPI void vgClear(VGint x, VGint y, VGint w, VGint h){
 #include "vg_filters.inc"
 #include "vg_pathops.inc"
 #include "vg_glyphs.inc"
+#include "vg_ext.inc"

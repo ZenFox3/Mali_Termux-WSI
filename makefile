@@ -171,7 +171,7 @@ VG_CFLAGS   := -I$(VG_DIR)/include -I$(TESS_DIR)/Include -I$(TESS_DIR)/Source \
                -fvisibility=hidden -Wno-unused-function
 VG_LIBS     := -lGLESv2 -lEGL -lm
 # shim version (override: make vg VG_VERSION_STR=0.2.0)
-VG_VERSION_STR ?= 0.1.0
+VG_VERSION_STR ?= 0.3.0
 VG_CFLAGS   += -DSHVG_VERSION='"$(VG_VERSION_STR)"'
 VG_INFO     := $(BIN)/vginfo
 VG_INFO_SRC := $(VG_TOOLS_DIR)/vginfo.c

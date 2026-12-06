@@ -173,6 +173,15 @@ SHAPI VGImage vgChildImage(VGImage parent, VGint x, VGint y, VGint w, VGint h){
     if(hd == VG_INVALID_HANDLE){ img_release(c); seterr(VG_OUT_OF_MEMORY_ERROR); }
     return hd;
 }
+
+SHAPI int vg_shim_image_export(VGImage h, unsigned *tex){
+    SHImage *im = h_get(h, K_IMAGE);
+    if(!im) return -1;
+    if(im->parent != VG_INVALID_HANDLE) return -2;
+    *tex = im->t->id;
+    return 0;
+}
+
 SHAPI VGImage vgGetParent(VGImage h){
     SHImage *im = h_get(h, K_IMAGE);
     if(!im){ seterr(VG_BAD_HANDLE_ERROR); return VG_INVALID_HANDLE; }
@@ -252,13 +261,13 @@ static void draw_img(const SHImage *im, const VGfloat *M, float rx, float ry, fl
                      int blend, int masked, int mode){
     float q[12] = { rx, ry,  rx+rw, ry,  rx+rw, ry+rh,   rx, ry,  rx+rw, ry+rh,  rx, ry+rh };
     draw_begin(blend, masked);
-    glUniformMatrix3fv(C->u_M, 1, GL_FALSE, M);
-    if(mode == VG_DRAW_IMAGE_MULTIPLY){ bind_paint(C->fill_paint, 2); glUniform1i(C->u_imode, 2); }
-    else { VGfloat id[9]; ident(id); glUniformMatrix3fv(C->u_PI, 1, GL_FALSE, id);
-           static const float white[4] = {1, 1, 1, 1}; bind_solid(white); glUniform1i(C->u_imode, 1); }
+    glUniformMatrix3fv(C->u.M, 1, GL_FALSE, M);
+    if(mode == VG_DRAW_IMAGE_MULTIPLY){ bind_paint(C->fill_paint, 2); glUniform1i(C->u.imode, 2); }
+    else { VGfloat id[9]; ident(id); glUniformMatrix3fv(C->u.PI, 1, GL_FALSE, id);
+           static const float white[4] = {1, 1, 1, 1}; bind_solid(white); glUniform1i(C->u.imode, 1); }
     glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, im->t->id); tex_filter();
-    glUniform2f(C->u_ioff, (float)im->x, (float)im->y);
-    glUniform2f(C->u_itex, (float)im->t->w, (float)im->t->h);
+    glUniform2f(C->u.ioff, (float)im->x, (float)im->y);
+    glUniform2f(C->u.itex, (float)im->t->w, (float)im->t->h);
     glBindBuffer(GL_ARRAY_BUFFER, C->vbo);
     glBufferData(GL_ARRAY_BUFFER, sizeof q, q, GL_STREAM_DRAW);
     glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);

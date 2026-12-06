@@ -4,7 +4,7 @@
 #include <VG/openvg.h>
 
 #ifndef SHVG_VERSION
-#define SHVG_VERSION "0.1.0"
+#define SHVG_VERSION "0.3.0"
 #endif
 
 #ifdef __cplusplus
@@ -18,6 +18,9 @@ void        vgResizeSurfaceSH(VGint width, VGint height);
 const char *vgShimVersionSH(void);
 /* Internal: path datatype/scale/bias without touching the VG error state (used by VGU). */
 VGboolean   vgGetPathInfoSH(VGPath path, VGint *datatype, VGfloat *scale, VGfloat *bias);
+/* For the EGL side (EGL_KHR_vg_parent_image): the GL texture behind a VGImage.
+ * Returns 0 on success, -1 for an invalid handle, -2 for a child image. */
+int         vg_shim_image_export(VGImage image, unsigned *tex);
 #ifdef __cplusplus
 }
 #endif

@@ -9,6 +9,8 @@
 #include <VG/openvg.h>
 #include <VG/vgu.h>
 #include <VG/vgshim.h>
+#define VG_VGEXT_PROTOTYPES 1
+#include <VG/vgext.h>
 
 #define W 64
 #define H 64
@@ -251,6 +253,94 @@ int main(void){
         PX(8, 8, a); PX(13, 8, b); PX(18, 8, c);
         REPORT("glyphs", ISC(a, 255, 0, 0, 255, 5) && b[3] == 0 && ISC(c, 255, 0, 0, 255, 5));
         vgDestroyPath(gp); vgDestroyFont(font);
+    }
+
+    /* 13. extensions: advertised in the string */
+    {
+        const char *ex = (const char*)vgGetString(VG_EXTENSIONS);
+        REPORT("ext string", ex && strstr(ex, "VG_KHR_EGL_image") && strstr(ex, "VG_KHR_iterative_average_blur") &&
+               strstr(ex, "VG_KHR_advanced_blending"));
+    }
+
+    /* 14. advanced blending: red, then white with DIFFERENCE -> cyan; MULTIPLY red*green -> black; XOR of two opaque -> clear */
+    {
+        VGfloat white[4] = { 1, 1, 1, 1 };
+        vgSetParameteri(paint, VG_PAINT_TYPE, VG_PAINT_TYPE_COLOR);
+        vgSetPaint(paint, VG_FILL_PATH);
+        vgClearPath(path, VG_PATH_CAPABILITY_ALL);
+        vguRect(path, 0, 0, W, H);
+
+        vgClear(0, 0, W, H);
+        vgSetParameterfv(paint, VG_PAINT_COLOR, 4, red);   vgDrawPath(path, VG_FILL_PATH);
+        vgSeti(VG_BLEND_MODE, VG_BLEND_DIFFERENCE_KHR);
+        vgSetParameterfv(paint, VG_PAINT_COLOR, 4, white); vgDrawPath(path, VG_FILL_PATH);
+        vgFinish(); PX(32, 32, a);
+        REPORT("blend diff", ISC(a, 0, 255, 255, 255, 5));
+
+        vgSeti(VG_BLEND_MODE, VG_BLEND_SRC_OVER);
+        vgClear(0, 0, W, H);
+        vgSetParameterfv(paint, VG_PAINT_COLOR, 4, red);   vgDrawPath(path, VG_FILL_PATH);
+        vgSeti(VG_BLEND_MODE, VG_BLEND_MULTIPLY);
+        vgSetParameterfv(paint, VG_PAINT_COLOR, 4, green); vgDrawPath(path, VG_FILL_PATH);
+        vgFinish(); PX(32, 32, b);
+        REPORT("blend multiply", ISC(b, 0, 0, 0, 255, 5));
+
+        vgSeti(VG_BLEND_MODE, VG_BLEND_SRC_OVER);
+        vgClear(0, 0, W, H);
+        vgSetParameterfv(paint, VG_PAINT_COLOR, 4, red);   vgDrawPath(path, VG_FILL_PATH);
+        vgSeti(VG_BLEND_MODE, VG_BLEND_XOR_KHR);
+        vgSetParameterfv(paint, VG_PAINT_COLOR, 4, green); vgDrawPath(path, VG_FILL_PATH);
+        vgFinish(); PX(32, 32, c);
+        REPORT("blend xor", c[3] == 0);
+
+        vgSeti(VG_BLEND_MODE, VG_BLEND_SRC_OVER);
+        vgSetParameterfv(paint, VG_PAINT_COLOR, 4, red);
+    }
+
+    /* 15. iterative average blur: one bright pixel in a 9x1 row, box 3 */
+    {
+        uint32_t row[9], out[9];
+        for(int i = 0; i < 9; i++) row[i] = (i == 4) ? 0xFFFFFFFFu : 0x000000FFu;
+        VGImage s = vgCreateImage(VG_sRGBA_8888, 9, 1, VG_IMAGE_QUALITY_NONANTIALIASED);
+        VGImage d = vgCreateImage(VG_sRGBA_8888, 9, 1, VG_IMAGE_QUALITY_NONANTIALIASED);
+        vgImageSubData(s, row, 36, VG_sRGBA_8888, 0, 0, 9, 1);
+        vgIterativeAverageBlurKHR(d, s, 3.f, 1.f, 1, VG_TILE_PAD);
+        vgGetImageSubData(d, out, 36, VG_sRGBA_8888, 0, 0, 9, 1);
+        REPORT("avg blur", abs((int)(out[4] >> 24) - 85) <= 2 && abs((int)(out[3] >> 24) - 85) <= 2 && (out[1] >> 24) == 0);
+        vgDestroyImage(s); vgDestroyImage(d);
+    }
+
+    /* 16. EGL image: GL texture -> EGLImage -> VGImage; and the texture behind a VGImage */
+    {
+        typedef void *(*CreateFn)(EGLDisplay, EGLContext, unsigned, void*, const EGLint*);
+        typedef unsigned (*DestroyFn)(EGLDisplay, void*);
+        CreateFn create = (CreateFn)eglGetProcAddress("eglCreateImageKHR");
+        DestroyFn destroy = (DestroyFn)eglGetProcAddress("eglDestroyImageKHR");
+        void *img = NULL; GLuint tex = 0;
+        uint32_t px4[4] = { 0xFF0000FFu, 0x00FF00FFu, 0x0000FFFFu, 0xFFFFFFFFu };     /* R, G, B, W (RGBA bytes) */
+        uint8_t bytes[16];
+        for(int i = 0; i < 4; i++){ bytes[i*4] = px4[i] >> 24; bytes[i*4+1] = px4[i] >> 16; bytes[i*4+2] = px4[i] >> 8; bytes[i*4+3] = px4[i]; }
+        glGenTextures(1, &tex); glBindTexture(GL_TEXTURE_2D, tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, bytes);
+        if(create) img = create(dpy, ctx, 0x30B1 /* EGL_GL_TEXTURE_2D_KHR */, (void*)(uintptr_t)tex, NULL);
+        if(!img){
+            printf("test %-14s: SKIP (no eglCreateImageKHR / EGL_KHR_gl_texture_2D_image)\n", "egl-image");
+        } else {
+            VGImage vi = vgCreateEGLImageTargetKHR((VGeglImageKHR)img);
+            uint32_t back32[4] = {0, 0, 0, 0};
+            if(vi) vgGetImageSubData(vi, back32, 8, VG_sRGBA_8888, 0, 0, 2, 2);
+            REPORT("egl-image", vi != VG_INVALID_HANDLE && vgGetParameteri(vi, VG_IMAGE_WIDTH) == 2 &&
+                   back32[0] == px4[0] && back32[3] == px4[3]);
+            if(vi) vgDestroyImage(vi);
+            if(destroy) destroy(dpy, img);
+        }
+        glDeleteTextures(1, &tex);
+
+        VGImage vi = vgCreateImage(VG_sRGBA_8888, 4, 4, VG_IMAGE_QUALITY_NONANTIALIASED);
+        VGImage kid = vgChildImage(vi, 0, 0, 2, 2);
+        unsigned t = 0;
+        REPORT("img export", vg_shim_image_export(vi, &t) == 0 && t != 0 && vg_shim_image_export(kid, &t) == -2);
+        vgDestroyImage(kid); vgDestroyImage(vi);
     }
 
     vgSeti(VG_IMAGE_QUALITY, VG_IMAGE_QUALITY_FASTER);

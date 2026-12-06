@@ -81,6 +81,9 @@
 #define EGL_SWAP_TEARING_HINT_VSYNC_EXT    0x35A1
 #define EGL_SWAP_TEARING_HINT_ASYNC_EXT    0x35A2
 #define EGL_SWAP_TEARING_HINT_DEFAULT_EXT  0x35A3
+#define EGL_VG_PARENT_IMAGE_KHR   0x30BA
+#define EGL_GL_TEXTURE_2D_KHR     0x30B1
+#define EGL_GL_TEXTURE_LEVEL_KHR  0x30BC
 
 #ifndef EGL_DEFAULT_DISPLAY
 #define EGL_DEFAULT_DISPLAY ((void*)0)
@@ -2299,7 +2302,54 @@ static void drm_img_release(void* img) {
     if (ahb_release) ahb_release(r->ab);
     free(r);
 }
-  
+      
+static void* vg_sym(const char* n) {
+    void* p = dlsym(RTLD_DEFAULT, n);    
+    if (p) return p;
+    static void* h;
+    if (!h) h = dlopen("libOpenVG.so", RTLD_NOW | RTLD_NOLOAD);
+    if (!h) h = dlopen("libOpenVG.so", RTLD_NOW | RTLD_GLOBAL);
+    return h ? dlsym(h, n) : NULL;
+}
+      
+static int vg_parent_available(void) {
+    return vg_sym("vg_shim_image_export") != NULL;
+}
+
+static int ctx_known(void* ctx) {
+    int r = 0;
+    if (!ctx) return 0;
+    pthread_mutex_lock(&G.mu);
+    for (int i = 0; i < G.nctx; i++) if (G.ctx[i] == ctx) { r = 1; break; }
+    pthread_mutex_unlock(&G.mu);
+    return r;
+}
+      
+static void* vg_parent_image(void* d, void* c, void* b,
+                             void* (*real_create)(void*, void*, unsigned, void*, const int*)) {
+    static const char* (*qs)(void*, int);
+    if (!qs) *(void**)&qs = rsym("eglQueryString");
+    if (!d || !qs || !qs(d, 0x3054)) { SET_ERR(E_BAD_DISPLAY); return NULL; }
+    if (!ctx_known(c))               { SET_ERR(E_BAD_CONTEXT); return NULL; }
+    if (!ctx_is_vg(c))               { SET_ERR(E_BAD_MATCH);   return NULL; }
+
+    int (*exp)(unsigned, unsigned*) = vg_sym("vg_shim_image_export");
+    if (!exp || !real_create)        { SET_ERR(E_BAD_MATCH);   return NULL; }
+
+    unsigned tex = 0;
+    int r = exp((unsigned)(uintptr_t)b, &tex);
+    DBG("[shim] vg_parent_image: handle=%lu export=%d tex=%u\n",
+        (unsigned long)(uintptr_t)b, r, tex);
+    if (r == -2)                     { SET_ERR(E_BAD_ACCESS);    return NULL; }
+    if (r || !tex)                   { SET_ERR(E_BAD_PARAMETER); return NULL; }
+
+    static const int attr[] = { EGL_GL_TEXTURE_LEVEL_KHR, 0, E_NONE };
+    void* img = real_create(d, c, EGL_GL_TEXTURE_2D_KHR, (void*)(uintptr_t)tex, attr);
+    DBG("[shim] vg_parent_image: mali create -> %p\n", img);
+    if (!img) mali_err("eglCreateImageKHR");
+    return img;
+}
+                      
 EXPORT void* eglCreateImageKHR(void* d, void* c, unsigned t, void* b, const int* a) {
     if (shim_init()) return NULL;
   if (t == 0x31D5) {                              /* EGL_WAYLAND_BUFFER_WL */
@@ -2332,6 +2382,7 @@ EXPORT void* eglCreateImageKHR(void* d, void* c, unsigned t, void* b, const int*
 }
     static void* (*f)(void*, void*, unsigned, void*, const int*);
     if (!f) *(void**)&f = rsym("eglCreateImageKHR");
+    if (t == EGL_VG_PARENT_IMAGE_KHR) return vg_parent_image(d, c, b, f);
     void* img = f ? f(d, c, t, b, a) : NULL;
     if (img && t == 0x3270) img_record(img, a);
     if (imp_ab) {
@@ -2644,15 +2695,16 @@ EXPORT const char* eglQueryString(void* d, int name) {
     const char* r = f ? f(d, name) : NULL;
     if (name != 0x3055 || !r) return r;
   
-    static const char* const extra[] = {
-        "EGL_KHR_surfaceless_context", "EGL_EXT_buffer_age",
-        "EGL_KHR_swap_buffers_with_damage", "EGL_EXT_swap_buffers_with_damage",
-        "EGL_NV_post_sub_buffer", "EGL_KHR_reusable_sync",
-        "EGL_KHR_create_context_no_error", "EGL_KHR_context_flush_control",
-        "EGL_KHR_image_pixmap", "EGL_ANDROID_get_native_client_buffer",
-        "EGL_ANDROID_native_fence_sync", "EGL_EXT_sync_reuse", "EGL_MESA_query_driver", "EGL_MESA_image_dma_buf_export", "EGL_MESA_drm_image", "EGL_EXT_swap_tearing_hint",
-        "EGL_WL_create_wayland_buffer_from_image", "EGL_WL_bind_wayland_display"
-    };
+static const char* const extra[] = {
+    "EGL_KHR_surfaceless_context", "EGL_EXT_buffer_age",
+    "EGL_KHR_swap_buffers_with_damage", "EGL_EXT_swap_buffers_with_damage",
+    "EGL_NV_post_sub_buffer", "EGL_KHR_reusable_sync",
+    "EGL_KHR_create_context_no_error", "EGL_KHR_context_flush_control",
+    "EGL_KHR_image_pixmap", "EGL_ANDROID_get_native_client_buffer",
+    "EGL_ANDROID_native_fence_sync", "EGL_EXT_sync_reuse", "EGL_MESA_query_driver", "EGL_MESA_image_dma_buf_export", "EGL_MESA_drm_image", "EGL_EXT_swap_tearing_hint",
+    "EGL_WL_create_wayland_buffer_from_image", "EGL_WL_bind_wayland_display",
+    "EGL_KHR_vg_parent_image"
+};
     static struct { const char* src; char* out; } cache[16];
     static int ncache;
 
@@ -2696,6 +2748,10 @@ EXPORT const char* eglQueryString(void* d, int name) {
     (!has_token(nb, "EGL_KHR_image_base") || !G.plat_wl)) continue;
       if (!strcmp(x, "EGL_WL_bind_wayland_display") && !has_token(nb, "EGL_KHR_image_base")) continue;
         if (!strcmp(x, "EGL_KHR_reusable_sync") && !has_token(nb, "EGL_KHR_fence_sync")) continue;
+      if (!strcmp(x, "EGL_KHR_vg_parent_image") &&
+    (!has_token(nb, "EGL_KHR_image_base") ||
+     !has_token(nb, "EGL_KHR_gl_texture_2D_image") ||
+     !vg_parent_available())) continue;
         n += snprintf(nb + n, cap - n, "%s%s", n ? " " : "", x);
     }
 
