@@ -916,7 +916,9 @@ on whatever GLES library is loaded, including the `libGLESv2.so.2` and
 - `Scripts/vg_glyphs.inc` – fonts and glyphs
 - `Scripts/vg_ext.inc` – Khronos extensions (EGL image, iterative average blur,
   the advanced-blending program)
-- `Scripts/libvgu_shim.c` – VGU (shapes and warp matrices)
+- `Scripts/vg_parametric.inc` – `VG_KHR_parametric_filter` (`vgParametricFilterKHR`)
+- `Scripts/libvgu_shim.c` – VGU (shapes and warp matrices) and the `vgu*KHR`
+  helpers of `VG_KHR_parametric_filter`
 - `include/VG/` – Khronos headers (`openvg.h`, `vgu.h`, `vgext.h`, `vgplatform.h`)
   and `vgshim.h` with the shim-specific calls
 - `Tools/vginfo.c` – reporting tool (not part of the library)
@@ -963,7 +965,8 @@ Link with `-lOpenVG`. `vginfo` prints the OpenVG and EGL info:
 `vgtest` runs a headless self-test (EGL pbuffer): fill, stroke with caps,
 dashes, linear and radial gradients, images, pattern paint, masking, alpha
 blending, path queries, an image filter, glyphs and the extensions (advanced
-blending, iterative blur, EGL image):
+blending, iterative blur, parametric filter with the VGU helpers, EGL sync,
+EGL image):
 
     ./bin/vgtest
 
@@ -976,10 +979,12 @@ The exit code is 0 on success and 2 if a test fails.
 | `VG_VENDOR` | `GL_VENDOR` of the current context (EGL vendor if GL returns none) |
 | `VG_RENDERER` | `GL_RENDERER` of the current context |
 | `VG_VERSION` | `1.1` |
-| `VG_EXTENSIONS` | `VG_KHR_EGL_image VG_KHR_iterative_average_blur VG_KHR_advanced_blending` |
+| `VG_EXTENSIONS` | `VG_KHR_EGL_image VG_KHR_iterative_average_blur VG_KHR_advanced_blending VG_KHR_parametric_filter`, plus `VG_KHR_EGL_sync` when the driver has `EGL_KHR_fence_sync` and `GL_OES_EGL_sync` |
 
-The shim's own version is `vgShimVersionSH()` (default `0.1.0`, set with
-`VG_VERSION_STR`). The strings are read once, in `vgCreateContextSH`.
+The shim's own version is `vgShimVersionSH()` (default `0.3.0`, set with
+`VG_VERSION_STR`). `VG_VENDOR` and `VG_RENDERER` are read once, in `vgCreateContextSH`;
+`VG_EXTENSIONS` is built on every call, because `VG_KHR_EGL_sync` depends on
+what the driver reports for the current context.
 
 ### How it works
 
@@ -1041,6 +1046,14 @@ The shim's own version is `vgShimVersionSH()` (default `0.1.0`, set with
   `vgGaussianBlur`, `vgLookup` and `vgLookupSingle` run on the CPU in
   floating point, honouring `VG_FILTER_CHANNEL_MASK`,
   `VG_FILTER_FORMAT_PREMULTIPLIED` and the four tiling modes.
+- **Parametric filter:** `vgParametricFilterKHR` combines the source image, a
+  blurred copy (only its alpha is used), a highlight and a shadow paint (solid
+  colour, or the colour ramp of a linear gradient), two offsets and the
+  `VG_PF_*_KHR` flags into glow, drop shadow and bevel effects in one call. It
+  runs on the CPU in premultiplied float and honours `VG_FILTER_CHANNEL_MASK`.
+  The `vgu*KHR` helpers create the blur with `vgIterativeAverageBlurKHR`
+  (`VG_TILE_PAD`, all channels written whatever the channel mask is) and then
+  call it.
 - **Glyphs:** path glyphs are copied from the path, image glyphs from the
   image. Drawing uses the glyph matrix and `VG_GLYPH_ORIGIN`, and advances
   the origin by the escapement.
@@ -1072,13 +1085,13 @@ The shim's own version is `vgShimVersionSH()` (default `0.1.0`, set with
 | Masking | `vgMask`, `vgRenderToMask`, `vgCreateMaskLayer`, `vgDestroyMaskLayer`, `vgFillMaskLayer`, `vgCopyMask` |
 | Filters | `vgColorMatrix`, `vgConvolve`, `vgSeparableConvolve`, `vgGaussianBlur`, `vgLookup`, `vgLookupSingle` |
 | Fonts | `vgCreateFont`, `vgDestroyFont`, `vgSetGlyphToPath`, `vgSetGlyphToImage`, `vgClearGlyph`, `vgDrawGlyph`, `vgDrawGlyphs` |
-| VGU | `vguLine`, `vguPolygon`, `vguRect`, `vguRoundRect`, `vguEllipse`, `vguArc`, `vguComputeWarpQuadToSquare`, `vguComputeWarpSquareToQuad`, `vguComputeWarpQuadToQuad` |
-| Extensions | `vgCreateEGLImageTargetKHR`, `vgIterativeAverageBlurKHR`, `VG_BLEND_*_KHR` (see below) |
+| VGU | `vguLine`, `vguPolygon`, `vguRect`, `vguRoundRect`, `vguEllipse`, `vguArc`, `vguComputeWarpQuadToSquare`, `vguComputeWarpSquareToQuad`, `vguComputeWarpQuadToQuad`, `vguDropShadowKHR`, `vguGlowKHR`, `vguBevelKHR`, `vguGradientGlowKHR`, `vguGradientBevelKHR` |
+| Extensions | `vgCreateEGLImageTargetKHR`, `vgIterativeAverageBlurKHR`, `vgParametricFilterKHR`, `VG_BLEND_*_KHR` (see below) |
 
 ### Extensions
 
-The shim implements three of the six extensions in `vgext.h` and lists them
-in `VG_EXTENSIONS`. The extension entry points are exported by the library;
+The shim implements four of the six extensions in `vgext.h` and lists them
+in `VG_EXTENSIONS`; it also advertises `VG_KHR_EGL_sync` (see the table). The extension entry points are exported by the library;
 they have no `vgGetProcAddress`, so an application either links them directly
 (define `VG_VGEXT_PROTOTYPES` before including `<VG/vgext.h>`) or gets them
 from `eglGetProcAddress`; the EGL shim would have to forward the `vg*KHR`
@@ -1089,15 +1102,16 @@ names to `libOpenVG` for that (not done in this part).
 | `VG_KHR_EGL_image` | `vgCreateEGLImageTargetKHR`: the EGLImage becomes a texture with `glEGLImageTargetTexture2DOES`, and the `VGImage` shares its storage. The size is read with `glGetTexLevelParameteriv` (GLES 3.1+); without it the call fails with `VG_ILLEGAL_ARGUMENT_ERROR`. The contents are treated as straight-alpha RGBA. |
 | `VG_KHR_iterative_average_blur` | `vgIterativeAverageBlurKHR` and the three parameters `VG_MAX_AVERAGE_BLUR_DIMENSION_KHR` (256), `VG_AVERAGE_BLUR_DIMENSION_RESOLUTION_KHR` (1/16) and `VG_MAX_AVERAGE_BLUR_ITERATIONS_KHR` (16). The filter is a box of `dimX` x `dimY` pixels, applied `iterative` times; fractional sizes weight the two edge pixels. It runs on the CPU like the other filters. |
 | `VG_KHR_advanced_blending` | All 23 modes, with the equations of the extension specification. The Porter-Duff ones are GL blend functions. The others read the destination in the fragment shader: with `GL_ARM_shader_framebuffer_fetch` when the driver has it (Mali), otherwise from a snapshot of the surface copied before each draw. The second program is built the first time such a mode is used. |
+| `VG_KHR_parametric_filter` | `vgParametricFilterKHR` and the five VGU helpers `vguDropShadowKHR`, `vguGlowKHR`, `vguBevelKHR`, `vguGradientGlowKHR` and `vguGradientBevelKHR`, following the pseudo-code of the extension (`VGU_IMAGE_IN_USE_ERROR` is `0xF010`). Paints may be solid or linear gradients; only the colour ramp is used, with `PAD` spread, and its first stop must have alpha 0. The ramps are not premultiplied, so start them with the effect colour at alpha 0: a ramp that starts at transparent black darkens the colour at low alpha. Where the extension text is inconsistent the shim deviates: with no highlight paint `hblur` is taken as 0 (and `sblur` with no shadow paint), otherwise glow would be empty and drop shadow would be a difference of two blurs (build with `-DPF_LITERAL_SPEC=1` for the literal text); `objectAlpha` is read as `1 - innerEffect.a`; the blur is sampled bilinearly and is 0 outside the image; `vguGradientBevelKHR` also accepts ramps whose stops are all below 0.5, which the pseudo-code reads past the array for. `VG_FILTER_FORMAT_PREMULTIPLIED` has no effect, the maths is always premultiplied. Overlapping `src` and `dst` is `VG_ILLEGAL_ARGUMENT_ERROR`, as the extension says. |
+| `VG_KHR_EGL_sync` | Advertised only. The string says that `eglCreateSyncKHR` may be used with this context. The fence is placed by the driver in the GLES stream the shim draws into, and the CPU filters are synchronous, so it covers all VG work. It is listed only when `eglQueryString(EGL_EXTENSIONS)` has `EGL_KHR_fence_sync` and `glGetString(GL_EXTENSIONS)` has `GL_OES_EGL_sync`. The shim does not intercept EGL: an application that binds `EGL_OPENVG_API` before `eglCreateSyncKHR` may get an error from the driver; with `EGL_OPENGL_ES_API` bound (as `vgtest` does) it works. |
 
 For the EGL side, `vg_shim_image_export(VGImage, unsigned *tex)` (declared in
 `vgshim.h`) returns the GL texture behind a `VGImage`: 0 on success, -1 for an
 invalid handle, -2 for a child image. An EGL shim can use it to implement
 `eglCreateImageKHR` with `EGL_VG_PARENT_IMAGE_KHR`.
 
-Not implemented: `VG_KHR_parametric_filter` (`vgParametricFilterKHR` and the
-`vgu*KHR` filters), `VG_NDS_paint_generation` and `VG_NDS_projective_geometry`.
-`VG_KHR_EGL_sync` belongs to the EGL registry.
+Not implemented: `VG_NDS_paint_generation` and `VG_NDS_projective_geometry`.
+`VG_KHR_EGL_sync` belongs to the EGL registry; the shim only advertises it.
 
 ### Limitations
 
@@ -1118,7 +1132,10 @@ Not implemented: `VG_KHR_parametric_filter` (`vgParametricFilterKHR` and the
   last dash are not joined.
 - Miter limits are checked in user space, not after the matrix.
 - Filters, image copies and `vgGetPixels` read back through the CPU, so
-  they are slow on large images.
+  they are slow on large images. This includes `vgParametricFilterKHR`, and
+  the `vgu*KHR` helpers also run a blur and allocate a temporary `A_8` image
+  per call. They clear the error state on entry, as the extension
+  pseudo-code does.
 - One context per process.
 
 
@@ -1129,7 +1146,7 @@ Not implemented: `VG_KHR_parametric_filter` (`vgParametricFilterKHR` and the
   today (see the OpenGL limitations)
 - and much more!
 - hook ASTC → BCn into the upload path (optional per-texture block cache)
-- OpenVG: `BW_1`/`A_1`/`A_4` formats, gamma-correct filters, `VG_KHR_parametric_filter`, the NDS extensions, anti-aliasing
+- OpenVG: `BW_1`/`A_1`/`A_4` formats, gamma-correct filters, the NDS extensions, anti-aliasing
 
 ## Notes from Arm engineers
 

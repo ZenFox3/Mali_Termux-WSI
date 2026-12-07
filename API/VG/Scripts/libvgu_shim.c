@@ -6,6 +6,8 @@
 #include <math.h>
 #include <VG/openvg.h>
 #include <VG/vgu.h>
+#define VG_VGEXT_PROTOTYPES 1
+#include <VG/vgext.h>   /* vgParametricFilterKHR, vgIterativeAverageBlurKHR, VG_PF_*_KHR */
 #include <VG/vgshim.h>
 
 #define SHAPI __attribute__((visibility("default")))
@@ -172,4 +174,138 @@ SHAPI VGUErrorCode vguComputeWarpQuadToQuad(VGfloat dx0, VGfloat dy0, VGfloat dx
     mul3(s2q, q2s, r);                       /* dst quad <- square <- src quad */
     memcpy(matrix, r, sizeof r);
     return VGU_NO_ERROR;
+}
+
+/* ================= VG_KHR_parametric_filter: VGU_IMAGE_IN_USE_ERROR = 0xF010 =================
+ * Each helper follows the pseudo-code of the extension. Differences: C instead of C++, the blur image is
+ * built with all channels enabled (a user VG_FILTER_CHANNEL_MASK would otherwise leave its alpha empty),
+ * and the gradient bevel handles a ramp whose stops are all below 0.5 (the pseudo-code reads past the array). */
+#define PF_VGU_IN_USE ((VGUErrorCode)0xF010)
+
+static VGUErrorCode pf_map(void){
+    switch(vgGetError()){
+    case VG_NO_ERROR:            return VGU_NO_ERROR;
+    case VG_BAD_HANDLE_ERROR:    return VGU_BAD_HANDLE_ERROR;
+    case VG_IMAGE_IN_USE_ERROR:  return PF_VGU_IN_USE;
+    case VG_OUT_OF_MEMORY_ERROR: return VGU_OUT_OF_MEMORY_ERROR;
+    default:                     return VGU_ILLEGAL_ARGUMENT_ERROR;
+    }
+}
+
+static VGUErrorCode pf_effect(VGImage dst, VGImage src, VGfloat dimX, VGfloat dimY, VGuint iterative, VGfloat strength,
+                              VGfloat dx, VGfloat dy, VGbitfield flags, VGbitfield quality, VGPaint hl, VGPaint sh){
+    VGUErrorCode e;
+    vgGetError();                                                        /* clear the error state */
+    VGint w = vgGetParameteri(src, VG_IMAGE_WIDTH), h = vgGetParameteri(src, VG_IMAGE_HEIGHT);
+    if(w <= 0 || h <= 0){ e = pf_map(); return e == VGU_NO_ERROR ? VGU_BAD_HANDLE_ERROR : e; }
+    VGImage blur = vgCreateImage(VG_A_8, w, h, quality);
+    if(blur == VG_INVALID_HANDLE){ e = pf_map(); return e == VGU_NO_ERROR ? VGU_OUT_OF_MEMORY_ERROR : e; }
+    VGint mask = vgGeti(VG_FILTER_CHANNEL_MASK);
+    vgSeti(VG_FILTER_CHANNEL_MASK, VG_RED | VG_GREEN | VG_BLUE | VG_ALPHA);
+    vgIterativeAverageBlurKHR(blur, src, dimX, dimY, iterative, VG_TILE_PAD);
+    vgSeti(VG_FILTER_CHANNEL_MASK, mask);
+    vgParametricFilterKHR(dst, src, blur, strength, dx, dy, flags, hl, sh);
+    vgDestroyImage(blur);
+    return pf_map();
+}
+
+static VGPaint pf_color_paint(VGuint rgba){
+    VGPaint p = vgCreatePaint();
+    if(p != VG_INVALID_HANDLE) vgSetColor(p, rgba);
+    return p;
+}
+static VGPaint pf_ramp_paint(VGuint n, const VGfloat *stops){
+    VGPaint p = vgCreatePaint();
+    if(p == VG_INVALID_HANDLE) return p;
+    vgSetParameterfv(p, VG_PAINT_COLOR_RAMP_STOPS, (VGint)n * 5, stops);
+    vgSetParameteri(p, VG_PAINT_COLOR_RAMP_SPREAD_MODE, VG_COLOR_RAMP_SPREAD_PAD);
+    vgSetParameteri(p, VG_PAINT_TYPE, VG_PAINT_TYPE_LINEAR_GRADIENT);
+    vgSetParameteri(p, VG_PAINT_COLOR_RAMP_PREMULTIPLIED, VG_FALSE);
+    return p;
+}
+static void pf_destroy(VGPaint a, VGPaint b){
+    if(a != VG_INVALID_HANDLE) vgDestroyPaint(a);
+    if(b != VG_INVALID_HANDLE) vgDestroyPaint(b);
+}
+
+SHAPI VGUErrorCode vguDropShadowKHR(VGImage dst, VGImage src, VGfloat dimX, VGfloat dimY, VGuint iterative,
+        VGfloat strength, VGfloat distance, VGfloat angle, VGbitfield filterFlags, VGbitfield allowedQuality,
+        VGuint shadowColorRGBA){
+    float dx = distance * cosf(angle * PI_F / 180.f), dy = distance * sinf(angle * PI_F / 180.f);
+    VGPaint sh = pf_color_paint(shadowColorRGBA);
+    if(sh == VG_INVALID_HANDLE) return VGU_OUT_OF_MEMORY_ERROR;
+    VGUErrorCode e = pf_effect(dst, src, dimX, dimY, iterative, strength, dx, dy, filterFlags, allowedQuality,
+                               VG_INVALID_HANDLE, sh);
+    pf_destroy(sh, VG_INVALID_HANDLE);
+    return e;
+}
+
+SHAPI VGUErrorCode vguGlowKHR(VGImage dst, VGImage src, VGfloat dimX, VGfloat dimY, VGuint iterative,
+        VGfloat strength, VGbitfield filterFlags, VGbitfield allowedQuality, VGuint glowColorRGBA){
+    VGPaint g = pf_color_paint(glowColorRGBA);
+    if(g == VG_INVALID_HANDLE) return VGU_OUT_OF_MEMORY_ERROR;
+    VGUErrorCode e = pf_effect(dst, src, dimX, dimY, iterative, strength, 0, 0, filterFlags, allowedQuality,
+                               VG_INVALID_HANDLE, g);
+    pf_destroy(g, VG_INVALID_HANDLE);
+    return e;
+}
+
+SHAPI VGUErrorCode vguBevelKHR(VGImage dst, VGImage src, VGfloat dimX, VGfloat dimY, VGuint iterative,
+        VGfloat strength, VGfloat distance, VGfloat angle, VGbitfield filterFlags, VGbitfield allowedQuality,
+        VGuint highlightColorRGBA, VGuint shadowColorRGBA){
+    float dx = distance * cosf(angle * PI_F / 180.f), dy = distance * sinf(angle * PI_F / 180.f);
+    VGPaint hl = pf_color_paint(highlightColorRGBA), sh = pf_color_paint(shadowColorRGBA);
+    if(hl == VG_INVALID_HANDLE || sh == VG_INVALID_HANDLE){ pf_destroy(hl, sh); return VGU_OUT_OF_MEMORY_ERROR; }
+    VGUErrorCode e = pf_effect(dst, src, dimX, dimY, iterative, strength, dx, dy, filterFlags, allowedQuality, hl, sh);
+    pf_destroy(hl, sh);
+    return e;
+}
+
+SHAPI VGUErrorCode vguGradientGlowKHR(VGImage dst, VGImage src, VGfloat dimX, VGfloat dimY, VGuint iterative,
+        VGfloat strength, VGfloat distance, VGfloat angle, VGbitfield filterFlags, VGbitfield allowedQuality,
+        VGuint stopsCount, const VGfloat *glowColorRampStops){
+    if(!stopsCount || !glowColorRampStops || ((uintptr_t)glowColorRampStops & 3)) return VGU_ILLEGAL_ARGUMENT_ERROR;
+    float dx = distance * cosf(angle * PI_F / 180.f), dy = distance * sinf(angle * PI_F / 180.f);
+    VGPaint g = pf_ramp_paint(stopsCount, glowColorRampStops);
+    if(g == VG_INVALID_HANDLE) return VGU_OUT_OF_MEMORY_ERROR;
+    VGUErrorCode e = pf_effect(dst, src, dimX, dimY, iterative, strength, -dx, -dy, filterFlags, allowedQuality,
+                               g, VG_INVALID_HANDLE);
+    pf_destroy(g, VG_INVALID_HANDLE);
+    return e;
+}
+
+/* The ramp is split at 0.5: the lower half (mirrored) drives the shadow, the upper half the highlight. */
+SHAPI VGUErrorCode vguGradientBevelKHR(VGImage dst, VGImage src, VGfloat dimX, VGfloat dimY, VGuint iterative,
+        VGfloat strength, VGfloat distance, VGfloat angle, VGbitfield filterFlags, VGbitfield allowedQuality,
+        VGuint stopsCount, const VGfloat *bevelColorRampStops){
+    if(!stopsCount || !bevelColorRampStops || ((uintptr_t)bevelColorRampStops & 3)) return VGU_ILLEGAL_ARGUMENT_ERROR;
+    float dx = distance * cosf(angle * PI_F / 180.f), dy = distance * sinf(angle * PI_F / 180.f);
+    const VGfloat *st = bevelColorRampStops;
+    int n = (int)stopsCount, mid, add = 0;
+    for(mid = 0; mid < n; mid++){
+        if(st[5*mid] == 0.5f) break;
+        if(st[5*mid] > 0.5f){ add = 1; break; }                           /* both ramps start with transparent black */
+    }
+    if(mid == n) add = 1;                                                 /* every stop is below 0.5 */
+    int nsh = mid + 1, nhl = add + n - mid;
+    VGfloat *fsh = malloc((size_t)nsh * 5 * sizeof *fsh), *fhl = malloc((size_t)nhl * 5 * sizeof *fhl);
+    if(!fsh || !fhl){ free(fsh); free(fhl); return VGU_OUT_OF_MEMORY_ERROR; }
+    int j = 0;
+    if(add){ for(int k = 0; k < 5; k++) fsh[k] = 0; j++; }
+    for(int i = mid - add; i >= 0; i--, j++){
+        fsh[5*j] = 2.f * (0.5f - st[5*i]);
+        for(int k = 1; k < 5; k++) fsh[5*j + k] = st[5*i + k];
+    }
+    j = 0;
+    if(add){ for(int k = 0; k < 5; k++) fhl[k] = 0; j++; }
+    for(int i = mid; i < n; i++, j++){
+        fhl[5*j] = 2.f * (st[5*i] - 0.5f);
+        for(int k = 1; k < 5; k++) fhl[5*j + k] = st[5*i + k];
+    }
+    VGPaint sh = pf_ramp_paint((VGuint)nsh, fsh), hl = pf_ramp_paint((VGuint)nhl, fhl);
+    free(fsh); free(fhl);
+    if(sh == VG_INVALID_HANDLE || hl == VG_INVALID_HANDLE){ pf_destroy(hl, sh); return VGU_OUT_OF_MEMORY_ERROR; }
+    VGUErrorCode e = pf_effect(dst, src, dimX, dimY, iterative, strength, dx, dy, filterFlags, allowedQuality, hl, sh);
+    pf_destroy(hl, sh);
+    return e;
 }

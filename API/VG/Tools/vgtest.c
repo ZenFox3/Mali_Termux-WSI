@@ -259,7 +259,34 @@ int main(void){
     {
         const char *ex = (const char*)vgGetString(VG_EXTENSIONS);
         REPORT("ext string", ex && strstr(ex, "VG_KHR_EGL_image") && strstr(ex, "VG_KHR_iterative_average_blur") &&
-               strstr(ex, "VG_KHR_advanced_blending"));
+               strstr(ex, "VG_KHR_advanced_blending") && strstr(ex, "VG_KHR_parametric_filter"));
+    }
+
+    /* 13b. VG_KHR_EGL_sync: advertised exactly when the driver has fence syncs; if so, a fence on this context works */
+    {
+        const char *ex = (const char*)vgGetString(VG_EXTENSIONS);
+        EGLDisplay dpy = eglGetCurrentDisplay();
+        const char *ee = eglQueryString(dpy, EGL_EXTENSIONS);
+        const char *ge = (const char*)glGetString(GL_EXTENSIONS);
+        int can = ee && strstr(ee, "EGL_KHR_fence_sync") && ge && strstr(ge, "GL_OES_EGL_sync");
+        int adv = ex && strstr(ex, "VG_KHR_EGL_sync") != NULL;
+        if(!can) REPORT("egl sync", !adv);
+        else {
+            typedef void *(*CreateSync)(EGLDisplay, unsigned, const EGLint*);
+            typedef int (*WaitSync)(EGLDisplay, void*, EGLint, unsigned long long);
+            typedef EGLBoolean (*DestroySync)(EGLDisplay, void*);
+            CreateSync cs = (CreateSync)eglGetProcAddress("eglCreateSyncKHR");
+            WaitSync ws = (WaitSync)eglGetProcAddress("eglClientWaitSyncKHR");
+            DestroySync ds = (DestroySync)eglGetProcAddress("eglDestroySyncKHR");
+            int ok = adv && cs && ws && ds;
+            if(ok){
+                vgClear(0, 0, W, H);
+                void *fence = cs(dpy, 0x30F9 /* EGL_SYNC_FENCE_KHR */, NULL);
+                /* 0x30F6 = EGL_CONDITION_SATISFIED_KHR; 1 = EGL_SYNC_FLUSH_COMMANDS_BIT_KHR; 1 s timeout */
+                ok = fence && ws(dpy, fence, 1, 1000000000ull) == 0x30F6 && ds(dpy, fence);
+            }
+            REPORT("egl sync", ok);
+        }
     }
 
     /* 14. advanced blending: red, then white with DIFFERENCE -> cyan; MULTIPLY red*green -> black; XOR of two opaque -> clear */
@@ -308,6 +335,97 @@ int main(void){
         vgGetImageSubData(d, out, 36, VG_sRGBA_8888, 0, 0, 9, 1);
         REPORT("avg blur", abs((int)(out[4] >> 24) - 85) <= 2 && abs((int)(out[3] >> 24) - 85) <= 2 && (out[1] >> 24) == 0);
         vgDestroyImage(s); vgDestroyImage(d);
+    }
+
+    /* 15b. parametric filter: one opaque white pixel (x=4) in a 9x1 row, blurred with a box of 3 (alpha 85 at x=3..5) */
+    {
+        const VGbitfield OUTVIS = VG_PF_OUTER_FLAG_KHR | VG_PF_OBJECT_VISIBLE_FLAG_KHR;
+        uint32_t row[9], one[9], out[9];
+        for(int i = 0; i < 9; i++){ row[i] = (i == 4) ? 0xFFFFFFFFu : 0u; one[i] = (i == 4) ? 0x000000FFu : 0u; }
+        VGImage s = vgCreateImage(VG_sRGBA_8888, 9, 1, VG_IMAGE_QUALITY_NONANTIALIASED);
+        VGImage b = vgCreateImage(VG_sRGBA_8888, 9, 1, VG_IMAGE_QUALITY_NONANTIALIASED);
+        VGImage d = vgCreateImage(VG_sRGBA_8888, 9, 1, VG_IMAGE_QUALITY_NONANTIALIASED);
+        vgImageSubData(s, row, 36, VG_sRGBA_8888, 0, 0, 9, 1);
+        vgIterativeAverageBlurKHR(b, s, 3.f, 1.f, 1, VG_TILE_PAD);
+
+        /* glow: red outside the object, object visible */
+        VGPaint pr = vgCreatePaint(); vgSetColor(pr, 0xFF0000FFu);
+        vgParametricFilterKHR(d, s, b, 1.f, 0, 0, OUTVIS, VG_INVALID_HANDLE, pr);
+        vgGetImageSubData(d, out, 36, VG_sRGBA_8888, 0, 0, 9, 1);
+        REPORT("pf glow", (out[3] >> 24) == 255 && abs((int)(out[3] & 255) - 85) <= 3 && (out[4] == 0xFFFFFFFFu) &&
+               (out[0] & 255) == 0);
+
+        /* knockout: the object itself disappears */
+        vgParametricFilterKHR(d, s, b, 1.f, 0, 0, VG_PF_OUTER_FLAG_KHR | VG_PF_KNOCKOUT_FLAG_KHR,
+                              VG_INVALID_HANDLE, pr);
+        vgGetImageSubData(d, out, 36, VG_sRGBA_8888, 0, 0, 9, 1);
+        REPORT("pf knockout", (out[4] & 255) == 0 && abs((int)(out[3] & 255) - 85) <= 3);
+
+        /* inner glow: 1 - blur (0.667) of red over white -> (255,85,85,255) at x=4 */
+        vgParametricFilterKHR(d, s, b, 1.f, 0, 0, VG_PF_INNER_FLAG_KHR | VG_PF_OBJECT_VISIBLE_FLAG_KHR,
+                              VG_INVALID_HANDLE, pr);
+        vgGetImageSubData(d, out, 36, VG_sRGBA_8888, 0, 0, 9, 1);
+        REPORT("pf inner", abs((int)(out[4] >> 24) - 255) <= 3 && abs((int)((out[4] >> 16) & 255) - 85) <= 3 &&
+               abs((int)((out[4] >> 8) & 255) - 85) <= 3 && (out[4] & 255) == 255);
+
+        /* drop shadow: unblurred alpha at x=4 shifted by +2 -> red at x=6, nothing at x=2 */
+        vgImageSubData(b, one, 36, VG_sRGBA_8888, 0, 0, 9, 1);
+        vgParametricFilterKHR(d, s, b, 1.f, 2.f, 0, OUTVIS, VG_INVALID_HANDLE, pr);
+        vgGetImageSubData(d, out, 36, VG_sRGBA_8888, 0, 0, 9, 1);
+        REPORT("pf shadow", out[6] == 0xFF0000FFu && (out[2] & 255) == 0 && out[4] == 0xFFFFFFFFu);
+
+        /* gradient paint: ratio = alpha * strength */
+        VGfloat stops[10] = { 0, 1, 0, 0, 0,  1, 1, 0, 0, 1 };   /* red, alpha 0 -> red, alpha 1 (ramp is not premultiplied) */
+        VGPaint pg = vgCreatePaint();
+        vgSetParameteri(pg, VG_PAINT_TYPE, VG_PAINT_TYPE_LINEAR_GRADIENT);
+        vgSetParameterfv(pg, VG_PAINT_COLOR_RAMP_STOPS, 10, stops);
+        vgParametricFilterKHR(d, s, b, 0.5f, 2.f, 0, VG_PF_OUTER_FLAG_KHR, VG_INVALID_HANDLE, pg);
+        vgGetImageSubData(d, out, 36, VG_sRGBA_8888, 0, 0, 9, 1);
+        REPORT("pf gradient", abs((int)(out[6] & 255) - 128) <= 3 && (out[6] >> 24) == 255);
+
+        /* errors */
+        VGPaint pl = vgCreatePaint(); vgSetParameteri(pl, VG_PAINT_TYPE, VG_PAINT_TYPE_RADIAL_GRADIENT);
+        VGfloat bad[10] = { 0, 0, 0, 0, 1,  1, 1, 0, 0, 1 };                      /* first stop alpha != 0 */
+        VGPaint pb = vgCreatePaint();
+        vgSetParameteri(pb, VG_PAINT_TYPE, VG_PAINT_TYPE_LINEAR_GRADIENT);
+        vgSetParameterfv(pb, VG_PAINT_COLOR_RAMP_STOPS, 10, bad);
+        vgGetError();
+        vgParametricFilterKHR(d, s, b, 1.f, 0, 0, OUTVIS, VG_INVALID_HANDLE, pl);
+        int e1 = vgGetError() == VG_ILLEGAL_ARGUMENT_ERROR;
+        vgParametricFilterKHR(d, s, b, 1.f, 0, 0, OUTVIS, pb, VG_INVALID_HANDLE);
+        int e2 = vgGetError() == VG_ILLEGAL_ARGUMENT_ERROR;
+        vgParametricFilterKHR(s, s, b, 1.f, 0, 0, OUTVIS, VG_INVALID_HANDLE, pr);
+        int e3 = vgGetError() == VG_ILLEGAL_ARGUMENT_ERROR;
+        vgParametricFilterKHR(VG_INVALID_HANDLE, s, b, 1.f, 0, 0, OUTVIS, VG_INVALID_HANDLE, pr);
+        int e4 = vgGetError() == VG_BAD_HANDLE_ERROR;
+        REPORT("pf errors", e1 && e2 && e3 && e4);
+
+        /* VGU helpers: blur + filter in one call */
+        vgImageSubData(s, row, 36, VG_sRGBA_8888, 0, 0, 9, 1);
+        VGUErrorCode ue = vguGlowKHR(d, s, 3.f, 1.f, 1, 1.f, OUTVIS, VG_IMAGE_QUALITY_NONANTIALIASED, 0xFF0000FFu);
+        vgGetImageSubData(d, out, 36, VG_sRGBA_8888, 0, 0, 9, 1);
+        REPORT("vgu glow", ue == VGU_NO_ERROR && abs((int)(out[3] & 255) - 85) <= 3 && out[4] == 0xFFFFFFFFu);
+
+        ue = vguDropShadowKHR(d, s, 1.f, 1.f, 1, 1.f, 2.f, 0.f, OUTVIS, VG_IMAGE_QUALITY_NONANTIALIASED, 0x000000FFu);
+        vgGetImageSubData(d, out, 36, VG_sRGBA_8888, 0, 0, 9, 1);
+        REPORT("vgu shadow", ue == VGU_NO_ERROR && out[6] == 0x000000FFu && out[4] == 0xFFFFFFFFu);
+
+        ue = vguGradientGlowKHR(d, s, 3.f, 1.f, 1, 1.f, 0.f, 0.f, OUTVIS, VG_IMAGE_QUALITY_NONANTIALIASED, 2, stops);
+        vgGetImageSubData(d, out, 36, VG_sRGBA_8888, 0, 0, 9, 1);
+        REPORT("vgu gradglow", ue == VGU_NO_ERROR && abs((int)(out[3] & 255) - 85) <= 3 && (out[3] >> 24) == 255);
+
+        VGfloat bst[15] = { 0, 0, 0, 0, 0,  0.5f, 0, 0, 0, 0,  1, 1, 1, 1, 1 };
+        ue = vguGradientBevelKHR(d, s, 3.f, 1.f, 1, 1.f, 1.f, 0.f, OUTVIS, VG_IMAGE_QUALITY_NONANTIALIASED, 3, bst);
+        int bev_ok = (ue == VGU_NO_ERROR);
+        ue = vguBevelKHR(d, s, 3.f, 1.f, 1, 1.f, 1.f, 0.f, OUTVIS, VG_IMAGE_QUALITY_NONANTIALIASED, 0xFFFFFFFFu, 0x000000FFu);
+        REPORT("vgu bevel", bev_ok && ue == VGU_NO_ERROR);
+
+        ue = vguGlowKHR(VG_INVALID_HANDLE, s, 3.f, 1.f, 1, 1.f, OUTVIS, VG_IMAGE_QUALITY_NONANTIALIASED, 0xFF0000FFu);
+        REPORT("vgu errors", ue == VGU_BAD_HANDLE_ERROR);
+        vgGetError();
+
+        vgDestroyPaint(pr); vgDestroyPaint(pg); vgDestroyPaint(pl); vgDestroyPaint(pb);
+        vgDestroyImage(s); vgDestroyImage(b); vgDestroyImage(d);
     }
 
     /* 16. EGL image: GL texture -> EGLImage -> VGImage; and the texture behind a VGImage */

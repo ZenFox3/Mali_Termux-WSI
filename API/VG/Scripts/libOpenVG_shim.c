@@ -348,12 +348,23 @@ SHAPI void vgResizeSurfaceSH(VGint w, VGint h){
     if(C->dst_tex){ glDeleteTextures(1, &C->dst_tex); C->dst_tex = 0; }
 }
 
+static int has_ext(const char *ex, const char *name);   /* vg_ext.inc */
+
 SHAPI const VGubyte *vgGetString(VGStringID name){
     switch(name){
     case VG_VENDOR:     return (const VGubyte*)sh_vendor;
     case VG_RENDERER:   return (const VGubyte*)sh_renderer;
     case VG_VERSION:    return (const VGubyte*)"1.1";
-    case VG_EXTENSIONS: return (const VGubyte*)"VG_KHR_EGL_image VG_KHR_iterative_average_blur VG_KHR_advanced_blending";
+    case VG_EXTENSIONS: {
+        /* VG_KHR_EGL_sync only says that eglCreateSyncKHR may be used with this context; the fence itself is
+         * placed by the driver in the GLES stream the shim draws into. Advertise it only if the driver can. */
+        static char ext[256];
+        EGLDisplay dpy = eglGetCurrentDisplay();
+        int sync = dpy != EGL_NO_DISPLAY && has_ext(eglQueryString(dpy, EGL_EXTENSIONS), "EGL_KHR_fence_sync") &&
+                   has_ext((const char*)glGetString(GL_EXTENSIONS), "GL_OES_EGL_sync");
+        snprintf(ext, sizeof ext, "VG_KHR_EGL_image VG_KHR_iterative_average_blur VG_KHR_advanced_blending "
+                 "VG_KHR_parametric_filter%s", sync ? " VG_KHR_EGL_sync" : "");
+        return (const VGubyte*)ext; }
     default: seterr(VG_ILLEGAL_ARGUMENT_ERROR); return NULL;
     }
 }
@@ -1382,3 +1393,4 @@ SHAPI void vgClear(VGint x, VGint y, VGint w, VGint h){
 #include "vg_pathops.inc"
 #include "vg_glyphs.inc"
 #include "vg_ext.inc"
+#include "vg_parametric.inc"
