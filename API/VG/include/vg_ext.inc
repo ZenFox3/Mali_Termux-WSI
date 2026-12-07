@@ -141,6 +141,8 @@ SHAPI void vgIterativeAverageBlurKHR(VGImage dst, VGImage src, VGfloat dimX, VGf
     a.iters = (int)iterative; a.tiling = (int)tiling; tile_fill_color(a.fill);
     a.nx = box_kernel(dimX, &a.kx); a.ny = box_kernel(dimY, &a.ky);
     if(!a.nx || !a.ny){ free(a.kx); free(a.ky); seterr(VG_OUT_OF_MEMORY_ERROR); return; }
-    flt_run(dst, src, f_avgblur, &a, -1, -1);
+    if(!gf_blur(dst, src, a.nx > 1 ? a.kx : NULL, a.nx > 1 ? a.nx : 0, a.ny > 1 ? a.ky : NULL, a.ny > 1 ? a.ny : 0,
+                a.iters, a.tiling))
+        flt_run(dst, src, f_avgblur, &a, -1, -1);
     free(a.kx); free(a.ky);
 }

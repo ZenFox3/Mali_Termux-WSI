@@ -27,6 +27,9 @@
 /* kind: 0 = VG_INVALID_HANDLE, 1 = colour, 2 = linear gradient (only its colour ramp is used) */
 typedef struct { int kind, ns, pre; float col[4], so[MAXSTOPS], sc[MAXSTOPS][4]; } PfPaint;
 
+static int gf_parametric(SHImage *d, SHImage *s, SHImage *b, float strength, float ox, float oy, VGbitfield flags,
+                         const PfPaint *hl, const PfPaint *sd);       /* GPU path, vg_gpufilter.inc */
+
 static int pf_load_paint(VGPaint h, PfPaint *o){
     memset(o, 0, sizeof *o);
     if(h == VG_INVALID_HANDLE) return 1;
@@ -133,5 +136,6 @@ SHAPI void vgParametricFilterKHR(VGImage dst, VGImage src, VGImage blur, VGfloat
     if(d->t == s->t && rects_overlap(d, s)){ seterr(VG_ILLEGAL_ARGUMENT_ERROR); return; }
     PfPaint hl, sd;
     if(!pf_load_paint(highlightPaint, &hl) || !pf_load_paint(shadowPaint, &sd)) return;
+    if(gf_parametric(d, s, b, strength, offsetX, offsetY, filterFlags, &hl, &sd)) return;
     pf_run(d, s, b, strength, offsetX, offsetY, filterFlags, &hl, &sd);
 }

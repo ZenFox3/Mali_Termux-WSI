@@ -289,6 +289,9 @@ static void mask_destroy(void);
 static int  adv_ready(void);
 static void adv_copy_dst(void);
 static void adv_destroy(void);
+static void gf_destroy(void);                                        /* vg_gpufilter.inc */
+static int  gf_colormatrix(VGImage dst, VGImage src, const float *m);
+static int  gf_blur(VGImage dst, VGImage src, const float *kx, int nx, const float *ky, int ny, int iters, int tiling);
 
 SHAPI VGboolean vgCreateContextSH(VGint w, VGint h){
     if(C) return VG_TRUE;
@@ -335,7 +338,7 @@ SHAPI VGboolean vgCreateContextSH(VGint w, VGint h){
 }
 SHAPI void vgDestroyContextSH(void){
     if(!C) return;
-    mask_destroy(); adv_destroy();
+    mask_destroy(); adv_destroy(); gf_destroy();
     glDeleteProgram(C->prog); glDeleteProgram(C->mprog);
     glDeleteBuffers(1, &C->vbo); glDeleteBuffers(1, &C->ibo);
     glDeleteVertexArrays(1, &C->vao); glDeleteFramebuffers(1, &C->fbo);
@@ -1394,3 +1397,4 @@ SHAPI void vgClear(VGint x, VGint y, VGint w, VGint h){
 #include "vg_glyphs.inc"
 #include "vg_ext.inc"
 #include "vg_parametric.inc"
+#include "vg_gpufilter.inc"

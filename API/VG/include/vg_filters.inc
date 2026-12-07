@@ -56,6 +56,7 @@ SHAPI void vgColorMatrix(VGImage dst, VGImage src, const VGfloat *matrix){
     if(!C) return;
     if(!matrix || ((uintptr_t)matrix & 3)){ seterr(VG_ILLEGAL_ARGUMENT_ERROR); return; }
     float m[20]; memcpy(m, matrix, sizeof m);
+    if(gf_colormatrix(dst, src, m)) return;                      /* GPU path, see vg_gpufilter.inc */
     flt_run(dst, src, f_cmatrix, m, -1, -1);
 }
 
@@ -158,7 +159,7 @@ SHAPI void vgGaussianBlur(VGImage dst, VGImage src, VGfloat sx, VGfloat sy, VGTi
     GaussCtx g; memset(&g, 0, sizeof g); g.tiling = (int)tiling; tile_fill_color(g.fill);
     g.nx = gauss_kernel(sx, &g.kx); g.ny = gauss_kernel(sy, &g.ky);
     if(!g.nx || !g.ny){ free(g.kx); free(g.ky); seterr(VG_OUT_OF_MEMORY_ERROR); return; }
-    flt_run(dst, src, f_gauss, &g, -1, -1);
+    if(!gf_blur(dst, src, g.kx, g.nx, g.ky, g.ny, 1, g.tiling)) flt_run(dst, src, f_gauss, &g, -1, -1);
     free(g.kx); free(g.ky);
 }
 

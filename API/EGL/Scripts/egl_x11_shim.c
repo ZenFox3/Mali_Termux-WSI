@@ -2094,7 +2094,7 @@ EXPORT unsigned eglChooseConfig(void* d, const int* at, void** c, int n, int* nu
             if (val != -1 && (val & 0x8)) {
                 val = (val & ~0x8) | (want_es1() ? 0x1 : 0x4);
             }
-            if (val != -1 && g_vg_mapped && (val & 0x2)) {
+            if (val != -1 && (val & 0x2)) {
                 val = (val & ~0x2) | 0x4;            /* Map VG bit onto ES2/ES3 */
             }
         }
@@ -3200,6 +3200,16 @@ EXPORT unsigned eglDestroyContext(void* d, void* ctx) {
     }
     return r;
 }
+
+static void vg_ensure_ctx(void* d, void* draw) {
+    if (!T_cur_vg) return;
+    int (*cr)(int, int) = vg_sym("vgCreateContextSH");
+    if (!cr) return;
+    int w = 1, h = 1, qw = 0, qh = 0;
+    if (draw && eglQuerySurface(d, draw, 0x3057, &qw) &&
+        eglQuerySurface(d, draw, 0x3056, &qh) && qw > 0 && qh > 0) { w = qw; h = qh; }
+    cr(w, h);   /* returns TRUE directly if C already exists */
+}
   
 EXPORT unsigned eglMakeCurrent(void* d, void* draw, void* read, void* ctx) {
     if (shim_init()) return 0;
@@ -3215,6 +3225,7 @@ EXPORT unsigned eglMakeCurrent(void* d, void* draw, void* read, void* ctx) {
             T_cur_gl = ctx ? ctx_is_gl(ctx) : 0;
             T_cur_vg = ctx ? ctx_is_vg(ctx) : 0;
             set_emu_ctx(ctx);
+          if (ctx) vg_ensure_ctx(d, draw);
         }
         return r;
     }
@@ -3232,6 +3243,7 @@ EXPORT unsigned eglMakeCurrent(void* d, void* draw, void* read, void* ctx) {
     T_cur_gl = ctx_is_gl(ctx);
     T_cur_vg = ctx_is_vg(ctx);
     set_emu_ctx(ctx);
+  vg_ensure_ctx(d, draw);
     return 1;
 }
 

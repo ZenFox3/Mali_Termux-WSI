@@ -6,6 +6,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <time.h>
 #include <VG/openvg.h>
 #include <VG/vgu.h>
 #include <VG/vgshim.h>
@@ -30,7 +31,43 @@ static const char *vgerr(VGErrorCode e){
     }
 }
 
-int main(void){
+/* GPU vs CPU filter comparison (see vg_gpufilter.inc): the same call runs twice, once normally and once with
+ * VG_FILTER_CPU=1, on a 37x23 image with random alpha, and the two results must agree within a few levels. */
+#define GFW 37
+#define GFH 23
+static void gfc_run(int id, VGImage d, VGImage s){
+    switch(id){
+    case 0: { VGfloat m[20] = { .3f, .6f, .1f, 0,   .5f, .2f, .3f, 0,   .1f, .1f, .8f, 0,   0, 0, 0, .9f,   .05f, 0, .1f, 0 };
+              vgColorMatrix(d, s, m); break; }
+    case 1: vgGaussianBlur(d, s, 1.5f, 2.f, VG_TILE_PAD); break;
+    case 2: vgGaussianBlur(d, s, 2.f, 1.f, VG_TILE_REPEAT); break;
+    case 3: vgGaussianBlur(d, s, 1.f, 1.f, VG_TILE_REFLECT); break;
+    case 4: vgGaussianBlur(d, s, 1.f, 1.f, VG_TILE_FILL); break;
+    case 5: vgIterativeAverageBlurKHR(d, s, 3.5f, 2.f, 3, VG_TILE_REFLECT); break;
+    case 6: vgIterativeAverageBlurKHR(d, s, 0.f, 0.f, 1, VG_TILE_PAD); break;
+    case 7: vguGlowKHR(d, s, 3.f, 3.f, 2, 1.5f, VG_PF_OUTER_FLAG_KHR | VG_PF_OBJECT_VISIBLE_FLAG_KHR,
+                       VG_IMAGE_QUALITY_NONANTIALIASED, 0x30C0FFC0u); break;
+    case 8: vguDropShadowKHR(d, s, 2.f, 2.f, 2, 1.f, 3.5f, 30.f, VG_PF_OUTER_FLAG_KHR | VG_PF_INNER_FLAG_KHR |
+                       VG_PF_OBJECT_VISIBLE_FLAG_KHR, VG_IMAGE_QUALITY_NONANTIALIASED, 0x000000C0u); break;
+    case 9: vguBevelKHR(d, s, 2.f, 2.f, 2, 1.f, 2.f, 45.f, VG_PF_INNER_FLAG_KHR | VG_PF_OUTER_FLAG_KHR |
+                       VG_PF_OBJECT_VISIBLE_FLAG_KHR, VG_IMAGE_QUALITY_NONANTIALIASED, 0xFFFFFFC0u, 0x000000C0u); break;
+    case 10: { VGfloat st[15] = { 0, 0, 0, 0, 0,  .5f, 0, 0, 0, 0,  1, 1, .5f, 0, 1 };
+               vguGradientBevelKHR(d, s, 2.f, 2.f, 1, 1.f, 2.f, 20.f, VG_PF_INNER_FLAG_KHR | VG_PF_OUTER_FLAG_KHR |
+                       VG_PF_OBJECT_VISIBLE_FLAG_KHR, VG_IMAGE_QUALITY_NONANTIALIASED, 3, st); break; }
+    }
+}
+#define GFCASES 11
+static const char *gfc_name[GFCASES] = { "cmatrix", "gauss pad", "gauss repeat", "gauss reflect", "gauss fill",
+    "avg blur x3", "avg blur none", "vgu glow", "vgu shadow", "vgu bevel", "vgu gradbevel" };
+
+static double now_ms(void){
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+static double t_last, t_start;          /* REPORT prints the time since the previous test */
+
+int main(int argc, char **argv){
+    int bench = argc > 1 && (!strcmp(argv[1], "-b") || !strcmp(argv[1], "--bench"));
     EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     EGLint maj, min;
     if(dpy == EGL_NO_DISPLAY || !eglInitialize(dpy, &maj, &min)){ fprintf(stderr, "EGL init failed\n"); return 1; }
@@ -50,6 +87,7 @@ int main(void){
     if(!vgCreateContextSH(W, H)){ fprintf(stderr, "vgCreateContextSH failed\n"); return 1; }
 
     int fails = 0;
+    t_last = t_start = now_ms();
     VGfloat clear[4] = {0, 0, 0, 0}, red[4] = {1, 0, 0, 1}, green[4] = {0, 1, 0, 1};
     vgSetfv(VG_CLEAR_COLOR, 4, clear);
     vgSeti(VG_MATRIX_MODE, VG_MATRIX_PATH_USER_TO_SURFACE);
@@ -59,7 +97,8 @@ int main(void){
 
 #define PX(x, y, v) glReadPixels((x), (y), 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (v))
 #define ISC(v, r, g, b, a, t) (abs((v)[0]-(r)) <= (t) && abs((v)[1]-(g)) <= (t) && abs((v)[2]-(b)) <= (t) && abs((v)[3]-(a)) <= (t))
-#define REPORT(name, ok) do { printf("test %-14s: %s\n", (name), (ok) ? "PASS" : "FAIL"); if(!(ok)) fails++; } while(0)
+#define REPORT(name, ok) do { double t_ = now_ms(); printf("test %-14s: %s  %8.2f ms\n", (name), (ok) ? "PASS" : "FAIL", t_ - t_last); \
+                              t_last = now_ms(); if(!(ok)) fails++; } while(0)
     unsigned char a[4], b[4], c[4];
 
     /* 1. fill: red triangle */
@@ -428,6 +467,48 @@ int main(void){
         vgDestroyImage(s); vgDestroyImage(b); vgDestroyImage(d);
     }
 
+    /* 15c. GPU filters must match the CPU reference: three configurations of format and channel mask each */
+    {
+        uint32_t px[GFW * GFH], init[GFW * GFH], og[GFW * GFH], oc[GFW * GFH];
+        uint32_t seed = 12345u;
+        for(int i = 0; i < GFW * GFH; i++){
+            seed = seed * 1664525u + 1013904223u; uint32_t r = seed;
+            uint32_t a = (r >> 24) % 5 == 0 ? 0 : 64 + ((r >> 5) & 191);
+            px[i] = (r & 0xFFFFFF00u) | a; init[i] = 0x336699AAu;
+        }
+        VGImage s = vgCreateImage(VG_sRGBA_8888, GFW, GFH, VG_IMAGE_QUALITY_NONANTIALIASED);
+        VGImage d = vgCreateImage(VG_sRGBA_8888, GFW, GFH, VG_IMAGE_QUALITY_NONANTIALIASED);
+        vgImageSubData(s, px, GFW * 4, VG_sRGBA_8888, 0, 0, GFW, GFH);
+        VGfloat tc[4] = { .2f, .4f, .6f, .5f };
+        vgSetfv(VG_TILE_FILL_COLOR, 4, tc);
+        const int fmts[3] = { 0, 1, 0 };
+        const int masks[3] = { VG_RED | VG_GREEN | VG_BLUE | VG_ALPHA, VG_RED | VG_GREEN | VG_BLUE | VG_ALPHA,
+                               VG_RED | VG_GREEN | VG_BLUE };
+        int allok = 1;
+        for(int id = 0; id < GFCASES; id++){
+            int worst = 0;
+            for(int cfg = 0; cfg < 3; cfg++){
+                vgSeti(VG_FILTER_FORMAT_PREMULTIPLIED, fmts[cfg]); vgSeti(VG_FILTER_CHANNEL_MASK, masks[cfg]);
+                unsetenv("VG_FILTER_CPU");
+                vgImageSubData(d, init, GFW * 4, VG_sRGBA_8888, 0, 0, GFW, GFH);
+                gfc_run(id, d, s); vgGetImageSubData(d, og, GFW * 4, VG_sRGBA_8888, 0, 0, GFW, GFH);
+                setenv("VG_FILTER_CPU", "1", 1);
+                vgImageSubData(d, init, GFW * 4, VG_sRGBA_8888, 0, 0, GFW, GFH);
+                gfc_run(id, d, s); vgGetImageSubData(d, oc, GFW * 4, VG_sRGBA_8888, 0, 0, GFW, GFH);
+                unsetenv("VG_FILTER_CPU");
+                for(int i = 0; i < GFW * GFH; i++) for(int k = 0; k < 4; k++){
+                    int df = abs((int)((og[i] >> (8 * k)) & 255) - (int)((oc[i] >> (8 * k)) & 255));
+                    if(df > worst) worst = df;
+                }
+            }
+            if(worst > 4){ printf("  gpu/cpu %-14s max diff %d\n", gfc_name[id], worst); allok = 0; }
+        }
+        vgSeti(VG_FILTER_FORMAT_PREMULTIPLIED, VG_FALSE);
+        vgSeti(VG_FILTER_CHANNEL_MASK, VG_RED | VG_GREEN | VG_BLUE | VG_ALPHA);
+        REPORT("gpu==cpu", allok);
+        vgDestroyImage(s); vgDestroyImage(d);
+    }
+
     /* 16. EGL image: GL texture -> EGLImage -> VGImage; and the texture behind a VGImage */
     {
         typedef void *(*CreateFn)(EGLDisplay, EGLContext, unsigned, void*, const EGLint*);
@@ -463,8 +544,41 @@ int main(void){
 
     vgSeti(VG_IMAGE_QUALITY, VG_IMAGE_QUALITY_FASTER);
     vgDestroyPath(path); vgDestroyPaint(paint);
+    /* optional: ./bin/vgtest -b  ->  ms and fps of every GPU filter against the CPU one */
+    if(bench){
+        const int BN = 256;
+        uint32_t *bp = malloc((size_t)BN * BN * 4), seed = 777u;
+        for(int i = 0; i < BN * BN; i++){ seed = seed * 1664525u + 1013904223u; bp[i] = seed | 0x80u; }
+        VGImage bs = vgCreateImage(VG_sRGBA_8888, BN, BN, VG_IMAGE_QUALITY_NONANTIALIASED);
+        VGImage bd = vgCreateImage(VG_sRGBA_8888, BN, BN, VG_IMAGE_QUALITY_NONANTIALIASED);
+        vgImageSubData(bs, bp, BN * 4, VG_sRGBA_8888, 0, 0, BN, BN);
+        double t_tests = now_ms() - t_start;
+        printf("\nbench %dx%d image, per call (fps = 1000 / ms)\n", BN, BN);
+        for(int id = 0; id < GFCASES; id++){
+            unsetenv("VG_FILTER_CPU");
+            gfc_run(id, bd, bs); vgFinish();                         /* warm-up: compiles the programs */
+            const int ng = 30, nc = 3;
+            double t0 = now_ms();
+            for(int i = 0; i < ng; i++) gfc_run(id, bd, bs);
+            vgFinish();
+            double tg = (now_ms() - t0) / ng;
+            setenv("VG_FILTER_CPU", "1", 1);
+            t0 = now_ms();
+            for(int i = 0; i < nc; i++) gfc_run(id, bd, bs);
+            double tc = (now_ms() - t0) / nc;
+            unsetenv("VG_FILTER_CPU");
+            printf("bench %-14s GPU %8.3f ms %7.0f fps | CPU %8.3f ms %7.0f fps | x%.1f\n",
+                   gfc_name[id], tg, 1000.0 / tg, tc, 1000.0 / tc, tc / tg);
+        }
+        vgDestroyImage(bs); vgDestroyImage(bd); free(bp);
+        vgGetError();
+        t_start = now_ms() - t_tests;                                /* keep the total about the tests only */
+        printf("\n");
+    }
+
     VGErrorCode e = vgGetError();
     printf("vgError         : %s\n", vgerr(e));
+    printf("total           : %.1f ms\n", now_ms() - t_start);
     printf("self-test       : %s\n", (fails || e != VG_NO_ERROR) ? "FAIL" : "PASS");
     return (fails || e != VG_NO_ERROR) ? 2 : 0;
 }
