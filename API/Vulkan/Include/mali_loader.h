@@ -5,6 +5,9 @@
 #include <vulkan/vulkan.h>
 #include <android/dlext.h>
 #include <dlfcn.h>
+#ifndef RTLD_DEEPBIND
+#define RTLD_DEEPBIND 0x8 /* glibc; absent in bionic headers */
+#endif
 #include "shim_dl.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -82,6 +85,15 @@ static void* mali_sphal_load(const char* path) {
 }
 #else
 static void* mali_sphal_load(const char* path) {
+    {
+        const char* drv = getenv("MALI_DRIVER");
+        if (drv && *drv) {
+            void* h = dlopen(drv, RTLD_NOW | RTLD_DEEPBIND);
+            if (h) return h;
+            fprintf(stderr, "mali error: MALI_DRIVER dlopen failed: %s\n", dlerror());
+            return NULL;
+        }
+    }
     void* l = dlopen("libdl_android.so", RTLD_NOW);
     mali_get_ns_fn get_ns = l ? (mali_get_ns_fn)dlsym(l, "android_get_exported_namespace") : NULL;
     void* ns = get_ns ? get_ns("sphal") : NULL;
@@ -183,8 +195,10 @@ static void mali_report(mali_ctx* c, const char* const* names, size_t n, int dev
 static int mali_load(mali_ctx* c, const char* path) {
     memset(c, 0, sizeof *c);
 
-    const char* b = strrchr(path, '/');
-    b = b ? b + 1 : path;
+    const char* g_mali_src = getenv("MALI_DRIVER");
+    if (!g_mali_src || !*g_mali_src) g_mali_src = path;
+    const char* b = strrchr(g_mali_src, '/');
+    b = b ? b + 1 : g_mali_src;
     snprintf(g_mali_name, sizeof g_mali_name, "%s", b);
 
     void* h = mali_sphal_load(path);

@@ -30,7 +30,6 @@
 
 /* Functions overridden by gl_compat.c / gl_es_emul.c / gl_desktop_ext.c (wrapper with display list recording / GL_FRONT_AND_BACK)
    that Mali already exports: their trampolines get an alternative name, pointer p_<name> remains. */
-/* Funcții noi adăugate pentru Dual-Source Blending și Pipeline Management */
 #define glBlendFunc                glx_ovr_glBlendFunc
 #define glBlendFuncSeparate        glx_ovr_glBlendFuncSeparate
 #define glBlendFunci               glx_ovr_glBlendFunci  
@@ -1158,7 +1157,7 @@ GLX_EXPORT int glXQueryVersion(void* dpy, int* maj, int* min) {
 }
 #define GLX_EXTS "GLX_ARB_get_proc_address GLX_ARB_create_context GLX_ARB_create_context_profile " \
     "GLX_EXT_create_context_es_profile GLX_EXT_create_context_es2_profile GLX_EXT_swap_control " \
-    "GLX_SGI_swap_control GLX_MESA_swap_control GLX_EXT_visual_info GLX_ARB_multisample GLX_EXT_texture_from_pixmap " \
+    "GLX_SGI_swap_control GLX_MESA_swap_control GLX_EXT_visual_info GLX_ARB_multisample " \
     "GLX_MESA_query_renderer GLX_EXT_buffer_age GLX_ARB_create_context_robustness GLX_SGI_video_sync"
 
 static const char* glx_extensions(void) {
@@ -1178,7 +1177,7 @@ GLX_EXPORT int glXGetConfig(void* dpy, void* vis, int attrib, int* value) {
     glx_xvi* vi = (glx_xvi*)vis;
     if (vi && glx_xlib() &&
         vi->visualid != GX.XVisualIDFromVisual(GX.XDefaultVisual(dpy, vi->screen))) {
-        /* Dacă este un visual ARGB valid (depth 32), permițăm interogarea */
+    
         if (vi->depth != 32) {
             if (attrib == 1) { *value = 0; return 0; }       /* GLX_USE_GL = False */
             return 4;                                        /* GLX_BAD_VISUAL */

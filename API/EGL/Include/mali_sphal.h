@@ -6,6 +6,10 @@
 #include <sys/types.h>
 #include <android/dlext.h>
 
+#ifndef RTLD_DEEPBIND
+#define RTLD_DEEPBIND 0x8 /* glibc; absent in bionic headers */
+#endif
+
 #define MALI_SPHAL_DEFAULT "/vendor/lib64/egl/libGLES_mali.so"
 
 typedef void* (*mali_get_ns_fn)(const char*);
@@ -19,6 +23,19 @@ static inline int mali_debug_enabled(void) {
 
 static inline void* mali_sphal_load(const char* path) {
     const int debug = mali_debug_enabled();
+
+    {
+        const char* drv = getenv("MALI_DRIVER");
+        if (drv && *drv) {
+            void* h = dlopen(drv, RTLD_NOW | RTLD_DEEPBIND);
+            if (h) {
+                if (debug) fprintf(stderr, "[shim] MALI_DRIVER load OK: %p\n", h);
+                return h;
+            }
+            fprintf(stderr, "[shim] MALI_DRIVER dlopen failed: %s\n", dlerror());
+            return NULL;
+        }
+    }
 
     
     void* l = dlopen("libdl_android.so", RTLD_NOW);

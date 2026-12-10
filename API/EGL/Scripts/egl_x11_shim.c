@@ -294,8 +294,9 @@ typedef struct shim_surf {
     /* Present worker */
     pthread_t th;
     int th_started, stop, qhead, qcount, inflight;
-    pthread_mutex_t mu;
-    pthread_cond_t cv_job, cv_free;
+    pthread_mutex_t mu __attribute__((aligned(8)));
+    pthread_cond_t cv_job __attribute__((aligned(8)));
+    pthread_cond_t cv_free __attribute__((aligned(8)));
     struct { int slot; void* sync; int fd; } q[MAX_BUFFERS];
 
     /* stats */
@@ -319,7 +320,7 @@ typedef struct shim_surf {
 } shim_surf;
 
 static struct {
-    pthread_mutex_t mu;
+    pthread_mutex_t mu __attribute__((aligned(8)));
     int ready;
     void *mali, *dpy, *gdpy;
     void *wdpy, *wl_native;
@@ -371,7 +372,7 @@ static inline shim_surf* cur_surf(void) {
 typedef void (*dbg_cb_t)(unsigned, const char*, int, void*, void*, const char*);
 
 static struct {
-    pthread_mutex_t mu;
+    pthread_mutex_t mu __attribute__((aligned(8)));
     dbg_cb_t cb;
     int on[4];                       /* CRITICAL, ERROR, WARN, INFO */
 } D = { .mu = PTHREAD_MUTEX_INITIALIZER, .on = {1, 1, 0, 0} };

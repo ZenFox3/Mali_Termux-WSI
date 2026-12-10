@@ -1237,6 +1237,27 @@ correct lifetime, nor the behavior of `EGL_ARM_implicit_external_sync`.
 Until then, keep the sync object alive until the duplicated fd has
 signaled.
 
+### ASTC transcoding (BCn → ASTC 4×4)
+
+Based on Arm engineers’ guidance (Discord `#mobile`) and Mali limitations,
+`gl_desktop_astc.h` implements on-the-fly BCn → ASTC 4×4 via compute shaders.
+
+- **Why compute?** ASTC is an API-level format: the GPU cannot render into
+  ASTC directly (no ROP path). Transcode is decode BCn → encode ASTC in
+  compute, then upload blocks to an ASTC texture (e.g. via PBO).
+- **Block size (UI):** prefer **4×4**; 5×5 / 6×6 when quality allows.
+  Text and fine gradients compress poorly at larger sizes. This encoder
+  targets 4×4 only.
+- **No AHB flags:** unlike AFBC, ASTC is not framebuffer compression; there
+  are no special AHardwareBuffer usage flags for it.
+- **Encoder limits:** single-partition, 4×4 weight grid, \~8 bpp (CEM 8 RGB /
+  CEM 12 RGBA). No multi-partition, no BC6H (HDR). Quality roughly BC1–BC7
+  for UI/albedo; below `astcenc -medium`.
+- **Double lossy:** BCn → ASTC re-compresses already lossy data; prefer
+  original RGBA when available.
+- **Multi-vendor note:** GPU encoding is viable, but each vendor may need
+  its own tuned compute path.
+  
 ### Further reading
 
 - [Mobile Application GPU Optimization Guide (MAGOG)](https://arm-software.github.io/magog/)
