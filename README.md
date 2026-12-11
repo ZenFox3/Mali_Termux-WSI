@@ -10,7 +10,9 @@ This project is licensed under the MIT License — see the [LICENSE](LICENSE) fi
 
 A zero-copy Window System Integration (WSI) layer that lets desktop Linux
 applications (X11, KDE, Minecraft, Firefox) run on Android’s proprietary
-ARM Mali GPU, **without root** and **without Mesa/Zink**.
+ARM Mali GPU, **without Android root** and **without Mesa/Zink**.
+
+Note for Proot users: If you are running in a proot (glibc) environment and want to test the loaders before my native glibc shim is ready, you can use [SaicharanKandukuri/proot-sphal](https://github.com/SaicharanKandukuri/proot-sphal). It uses the loaders from this project and works in glibc environments.
 
 ### Local device
 
