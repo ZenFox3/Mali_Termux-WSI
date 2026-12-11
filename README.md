@@ -42,6 +42,25 @@ No root, no custom kernel, no modifications to the system partition.
 | Mali-G72 | @nonameforidea |
 | Mali-G77 MC9 | @bullymaguire0024 (BullyMaguire) |
 
+### Requirements
+
+To run this WSI shim and achieve hardware acceleration, your device and environment must meet the following minimum conditions:
+
+- **GPU:** ARM Mali-G52 or Mali-G78 and newer (Bifrost / Valhall architectures).
+  Note: Older drivers or GPUs (e.g., Mali-G72) might work, but may lack certain hardware features or extensions.
+- **CPU Architecture:** AArch64 (ARM64). The assembly trampolines are written exclusively for this architecture.
+- **Android OS:** Android 10 (API 29) or newer.
+  Note: Required by the build (`clang` enforces a minimum of API 29 and blocks API 28), and aligns with `AHardwareBuffer` (AHB) zero-copy support and native dma-buf sharing. Older Android versions (such as Android 9) are best-effort depending on driver/VNDK support.
+- **Graphics APIs:**
+
+| API | Requirement |
+| :--- | :--- |
+| OpenGL ES | OpenGL ES 3.2 (required for zero-copy paths and compute shaders). |
+| Vulkan | Vulkan 1.1 or newer (required for the Vulkan WSI path). |
+
+- **Environment:** Termux (including `proot` / `chroot` setups as needed) with an X11/XCB server (e.g., Termux:X11) or a Wayland compositor (e.g., Weston, Sway).
+  Note: Native Android/Termux runs against Bionic, while `proot` or `chroot` environments typically use glibc—be mindful of ABI/library boundaries and `LD_LIBRARY_PATH` / `LD_PRELOAD` matching when bridging between Bionic and glibc.
+
 ## Contents
 
 - [Overview](#overview)
