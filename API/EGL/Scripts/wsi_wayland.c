@@ -41,7 +41,7 @@
 #define WDBG(...) do { if (getenv("EGL_DEBUG")) fprintf(stderr, __VA_ARGS__); } while (0)
 
 void wl_wsi_set_dead(struct wl_wsi* w);
-struct fmt_ent { uint32_t fourcc; int linear, implicit; };
+struct fmt_ent { uint32_t fourcc; int linear, implicit; int nmods; uint64_t mods[4]; };
 struct buf_ud  { struct wl_wsi* w; int idx; int state; /* 0 pending, 1 ok, 2 failed */ };
 
 struct wl_wsi {
@@ -52,6 +52,8 @@ struct wl_wsi {
     struct wl_registry* reg;
     struct zwp_linux_dmabuf_v1* dmabuf;
     struct wl_shm*              shm;
+    struct zwp_linux_dmabuf_feedback_v1* feedback;
+    int                         feedback_done;
     void*                       shm_map;
     size_t                      shm_size;
     uint32_t                    shm_stride;
@@ -145,15 +147,21 @@ static void dmabuf_modifier(void* d, struct zwp_linux_dmabuf_v1* z, uint32_t f,
     else if (m == MOD_INVALID) e->implicit = 1;
 }
 static const struct zwp_linux_dmabuf_v1_listener dmabuf_l = { dmabuf_format, dmabuf_modifier };
+static const struct zwp_linux_dmabuf_feedback_v1_listener fb_l;
 
 static void reg_global(void* d, struct wl_registry* r, uint32_t name,
                        const char* iface, uint32_t ver) {
     struct wl_wsi* w = d;
     if (!strcmp(iface, zwp_linux_dmabuf_v1_interface.name) && !w->dmabuf) {
-        uint32_t v = ver < 3 ? ver : 3;
+        uint32_t v = ver < 4 ? ver : 4;
         w->dmabuf = wl_registry_bind(r, name, &zwp_linux_dmabuf_v1_interface, v);
         w->dmabuf_ver = v;
         zwp_linux_dmabuf_v1_add_listener(w->dmabuf, &dmabuf_l, w);
+        if (v >= 4) {
+            w->feedback = zwp_linux_dmabuf_v1_get_default_feedback(w->dmabuf);
+            if (w->feedback)
+                zwp_linux_dmabuf_feedback_v1_add_listener(w->feedback, &fb_l, w);
+        }
     } else if (!strcmp(iface, wl_shm_interface.name) && !w->shm) {
         w->shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
     }
@@ -184,9 +192,53 @@ static void params_failed(void* data, struct zwp_linux_buffer_params_v1* p) {
 }
 static const struct zwp_linux_buffer_params_v1_listener params_l = { params_created, params_failed };
 
+struct fb_table_ent { uint32_t format, pad; uint64_t mod; };
+
+static void fb_format_table(void* d, struct zwp_linux_dmabuf_feedback_v1* fb,
+                            int32_t fd, uint32_t size) {
+    (void)fb;
+    struct wl_wsi* w = d;
+    if (size % sizeof(struct fb_table_ent)) { close(fd); return; }
+    void* map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) return;
+    const struct fb_table_ent* e = map;
+    uint32_t n = size / sizeof *e;
+    for (uint32_t i = 0; i < n; i++) {
+        struct fmt_ent* f = fmt_get(w, e[i].format);
+        if (!f) continue;
+        if (e[i].mod == MOD_LINEAR) f->linear = 1;
+        if (f->nmods < 4) f->mods[f->nmods++] = e[i].mod;
+    }
+    munmap(map, size);
+}
+static void fb_done(void* d, struct zwp_linux_dmabuf_feedback_v1* fb) {
+    struct wl_wsi* w = d;
+    w->feedback_done = 1;
+    if (w->feedback == fb) w->feedback = NULL;
+    zwp_linux_dmabuf_feedback_v1_destroy(fb);
+}
+static void fb_main_device(void* d, struct zwp_linux_dmabuf_feedback_v1* f, struct wl_array* a) {
+    (void)d; (void)f; (void)a;
+}
+static void fb_tranche_done(void* d, struct zwp_linux_dmabuf_feedback_v1* f) { (void)d; (void)f; }
+static void fb_tranche_target_device(void* d, struct zwp_linux_dmabuf_feedback_v1* f,
+                                     struct wl_array* a) { (void)d; (void)f; (void)a; }
+static void fb_tranche_formats(void* d, struct zwp_linux_dmabuf_feedback_v1* f,
+                               struct wl_array* a) { (void)d; (void)f; (void)a; }
+static void fb_tranche_flags(void* d, struct zwp_linux_dmabuf_feedback_v1* f, uint32_t v) {
+    (void)d; (void)f; (void)v;
+}
+static const struct zwp_linux_dmabuf_feedback_v1_listener fb_l = {
+    fb_done, fb_format_table, fb_main_device, fb_tranche_done,
+    fb_tranche_target_device, fb_tranche_formats, fb_tranche_flags };
+
 int wl_wsi_format_ok(struct wl_wsi* w, uint32_t fourcc) {
     for (int i = 0; i < w->nf; i++)
-        if (w->fmts[i].fourcc == fourcc) return w->fmts[i].linear || w->fmts[i].implicit;
+        if (w->fmts[i].fourcc == fourcc) {
+            if (w->feedback_done) return w->fmts[i].linear;   /* we allocate linear only */
+            return w->fmts[i].linear || w->fmts[i].implicit;
+        }
     return 0;
 }
 
@@ -536,6 +588,7 @@ static void wsi_free(struct wl_wsi* w) {
     for (int i = 0; i < MAXB; i++) if (w->buf[i]) wl_buffer_destroy(w->buf[i]);
     if (w->frame) wl_callback_destroy(w->frame);
     if (w->shm_map) munmap(w->shm_map, w->shm_size);
+    if (w->feedback) zwp_linux_dmabuf_feedback_v1_destroy(w->feedback);
     if (w->shm) wl_shm_destroy(w->shm);
     if (w->sw) wl_proxy_wrapper_destroy(w->sw);
     if (w->dmabuf) zwp_linux_dmabuf_v1_destroy(w->dmabuf);
@@ -585,15 +638,21 @@ struct wl_wsi* wl_wsi_create(void* dpy, void* surface, wl_wsi_release_fn rel, vo
         goto fail;
     }
     if (wl_display_roundtrip_queue(w->dpy, w->q) < 0) goto fail;   /* format/modifier */
+    if (w->feedback && !w->feedback_done &&
+        wl_display_roundtrip_queue(w->dpy, w->q) < 0) goto fail;   /* v4 feedback */
 
     w->sw = wl_proxy_create_wrapper(surface);
     if (!w->sw) goto fail;
     wl_proxy_set_queue((struct wl_proxy*)w->sw, w->q);
 
     WDBG("[shim-wl] dmabuf v%u, %d formats\n", w->dmabuf_ver, w->nf);
-    for (int i = 0; i < w->nf; i++)
-        WDBG("[shim-wl]   fourcc=0x%x linear=%d implicit=%d\n",
-             w->fmts[i].fourcc, w->fmts[i].linear, w->fmts[i].implicit);
+    for (int i = 0; i < w->nf; i++) {
+        WDBG("[shim-wl]   fourcc=0x%x linear=%d implicit=%d mods=%d",
+             w->fmts[i].fourcc, w->fmts[i].linear, w->fmts[i].implicit, w->fmts[i].nmods);
+        for (int k = 0; k < w->fmts[i].nmods; k++)
+            WDBG(" 0x%llx", (unsigned long long)w->fmts[i].mods[k]);
+        WDBG("\n");
+    }
     return w;
 fail:
     wsi_free(w);

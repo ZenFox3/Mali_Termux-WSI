@@ -194,8 +194,9 @@ typedef struct {
     struct wl_registry*         wl_reg;
     struct wl_shm*              shm;
     struct zwp_linux_dmabuf_v1* dmabuf;
+    struct zwp_linux_dmabuf_feedback_v1* feedback;
     uint32_t  dmabuf_ver;
-    int       dmabuf_ok, have_linear;
+    int       dmabuf_ok, have_linear, feedback_done;
     uint32_t  mod_hi, mod_lo;
     struct wl_callback*         frame_cb;
     int       frame_pending;
@@ -1060,15 +1061,64 @@ static void wsi_wl_dmabuf_modifier(void* d, struct zwp_linux_dmabuf_v1* z,
 static const struct zwp_linux_dmabuf_v1_listener wsi_wl_dmabuf_lst = {
     wsi_wl_dmabuf_format, wsi_wl_dmabuf_modifier };
 
+struct wsi_fb_ent { uint32_t format, pad; uint64_t mod; };
+
+static void wsi_wl_fb_table(void* d, struct zwp_linux_dmabuf_feedback_v1* fb,
+                            int32_t fd, uint32_t size) {
+    (void)fb;
+    wsi_surface* sf = d;
+    if (size % sizeof(struct wsi_fb_ent)) { close(fd); return; }
+    void* map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) return;
+    const struct wsi_fb_ent* e = map;
+    for (uint32_t i = 0; i < size / sizeof *e; i++) {
+        if (e[i].format != WSI_DRM_XRGB8888) continue;
+        if (e[i].mod == 0) {
+            sf->have_linear = 1; sf->dmabuf_ok = 1;
+            sf->mod_hi = 0; sf->mod_lo = 0;
+        }
+    }
+    munmap(map, size);
+}
+static void wsi_wl_fb_done(void* d, struct zwp_linux_dmabuf_feedback_v1* fb) {
+    wsi_surface* sf = d;
+    sf->feedback_done = 1;
+    if (!sf->have_linear) sf->dmabuf_ok = 0;   /* we allocate linear only */
+    if (sf->feedback == fb) sf->feedback = NULL;
+    zwp_linux_dmabuf_feedback_v1_destroy(fb);
+}
+static void wsi_wl_fb_main(void* d, struct zwp_linux_dmabuf_feedback_v1* f, struct wl_array* a) {
+    (void)d; (void)f; (void)a;
+}
+static void wsi_wl_fb_tdone(void* d, struct zwp_linux_dmabuf_feedback_v1* f) { (void)d; (void)f; }
+static void wsi_wl_fb_tdev(void* d, struct zwp_linux_dmabuf_feedback_v1* f, struct wl_array* a) {
+    (void)d; (void)f; (void)a;
+}
+static void wsi_wl_fb_tfmt(void* d, struct zwp_linux_dmabuf_feedback_v1* f, struct wl_array* a) {
+    (void)d; (void)f; (void)a;
+}
+static void wsi_wl_fb_tflags(void* d, struct zwp_linux_dmabuf_feedback_v1* f, uint32_t v) {
+    (void)d; (void)f; (void)v;
+}
+static const struct zwp_linux_dmabuf_feedback_v1_listener wsi_wl_fb_lst = {
+    wsi_wl_fb_done, wsi_wl_fb_table, wsi_wl_fb_main, wsi_wl_fb_tdone,
+    wsi_wl_fb_tdev, wsi_wl_fb_tfmt, wsi_wl_fb_tflags };
+
 static void wsi_wl_reg_global(void* d, struct wl_registry* r, uint32_t name,
         const char* iface, uint32_t ver) {
     wsi_surface* sf = d;
     if (!strcmp(iface, "wl_shm")) {
         sf->shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
     } else if (!strcmp(iface, "zwp_linux_dmabuf_v1") && ver >= 2) {
-        sf->dmabuf_ver = ver < 3 ? ver : 3;
+        sf->dmabuf_ver = ver < 4 ? ver : 4;
         sf->dmabuf = wl_registry_bind(r, name, &zwp_linux_dmabuf_v1_interface, sf->dmabuf_ver);
         zwp_linux_dmabuf_v1_add_listener(sf->dmabuf, &wsi_wl_dmabuf_lst, sf);
+        if (sf->dmabuf_ver >= 4) {
+            sf->feedback = zwp_linux_dmabuf_v1_get_default_feedback(sf->dmabuf);
+            if (sf->feedback)
+                zwp_linux_dmabuf_feedback_v1_add_listener(sf->feedback, &wsi_wl_fb_lst, sf);
+        }
     }
 }
 
@@ -1081,6 +1131,7 @@ static const struct wl_registry_listener wsi_wl_reg_lst = {
 
 static void wsi_wl_surface_free(wsi_surface* s) {
     if (s->frame_cb) { wl_callback_destroy(s->frame_cb); s->frame_cb = NULL; }
+    if (s->feedback) zwp_linux_dmabuf_feedback_v1_destroy(s->feedback);
     if (s->dmabuf)   zwp_linux_dmabuf_v1_destroy(s->dmabuf);
     if (s->shm)      wl_shm_destroy(s->shm);
     if (s->wl_sw)    wl_proxy_wrapper_destroy(s->wl_sw);
@@ -1114,6 +1165,8 @@ static VkResult VKAPI_CALL wsi_CreateWaylandSurfaceKHR(VkInstance i,
     wl_registry_add_listener(s->wl_reg, &wsi_wl_reg_lst, s);
     wl_display_roundtrip_queue(s->wl_dpy, s->wl_q);
     wl_display_roundtrip_queue(s->wl_dpy, s->wl_q);
+    if (s->feedback && !s->feedback_done)
+        wl_display_roundtrip_queue(s->wl_dpy, s->wl_q);
 
     if (!s->shm && !s->dmabuf_ok) {
         fprintf(stderr, "vulkan_error:: Wayland: no wl_shm and no usable linux-dmabuf\n");
