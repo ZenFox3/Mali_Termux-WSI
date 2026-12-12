@@ -284,6 +284,7 @@ typedef struct shim_surf {
     int releasing;   /* Claimed by a single teardown */
     int dmabuf_inited, dmabuf_failed, no_idle, swz, fmt;
     int wl_shm;                       /* wl_shm CPU-copy fallback */
+    int keep_attached;                /* resizing: leave the old buffer attached */
     void* shm_map[MAX_BUFFERS];       /* one writable mapping per slot */
     dmabuf_slot_t slots[MAX_BUFFERS];
     int current_slot;
@@ -1032,7 +1033,7 @@ static void slot_free(dmabuf_slot_t* sl, int with_gl) {
 static void dmabuf_teardown(shim_surf* s, int with_gl) {
     /* Releases arrive through swl_on_release(), which takes s->mu. Wait before
      * worker_stop() destroys the mutex, and before the AHB memory is freed. */
-    if (s->kind == KIND_WL && s->wl) {
+    if (s->kind == KIND_WL && s->wl && !s->keep_attached) {
         wl_wsi_detach(s->wl);
         int held = wl_wsi_wait_released(s->wl, 250);
         if (held) DBG("[shim] wayland: %d buffer(s) still held at teardown\n", held);
@@ -1535,7 +1536,9 @@ static int dmabuf_resize(shim_surf* s, int nw, int nh) {
     int ver = ctx_ver(s->ctx);
     int ow = s->w, oh = s->h;
     DBG("[shim] resize %dx%d -> %dx%d\n", ow, oh, nw, nh);
+    s->keep_attached = 1;
     dmabuf_teardown(s, 1);
+    s->keep_attached = 0;
     s->pend_w = s->pend_h = 0;
     s->w = nw; s->h = nh;
     if (dmabuf_init(s, ver) == 0) return 0;
@@ -1598,10 +1601,17 @@ static void dmabuf_swap(shim_surf* s) {
     if (s->ev_active || s->kind == KIND_WL) {
         int pw = __atomic_load_n(&s->pend_w, __ATOMIC_RELAXED);
         int ph = __atomic_load_n(&s->pend_h, __ATOMIC_RELAXED);
+        if (s->kind == KIND_WL && s->wlwin) {
+            int ww = 0, hh = 0; void* wsurf = NULL;
+            /* libwayland-egl updates wl_egl_window in place; the private
+             * resize hook is not reliable, so read the real window size. */
+            if (!wl_wsi_window_info(s->wlwin, &ww, &hh, &wsurf) && ww > 0 && hh > 0) {
+                pw = ww; ph = hh;
+            }
+        }
         if (pw > 0 && ph > 0 && (pw != s->w || ph != s->h)) {
             if (dmabuf_resize(s, pw, ph) < 0) return;
-            /* Wayland: keep going and present this frame into the new buffers.
-             * Returning here left the surface detached for the whole drag. */
+            /* Keep going and present this frame into the new buffers. */
         }
     }
 
