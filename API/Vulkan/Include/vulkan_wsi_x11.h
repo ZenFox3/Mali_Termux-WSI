@@ -1235,8 +1235,26 @@ static int wsi_import_fd(wsi_swapchain* s, uint32_t i, int fd, size_t len, uint3
     return 0;
 }
 
+static int wsi_wl_presented(wsi_swapchain* s) {
+    int n = 0;
+    for (uint32_t i = 0; i < s->n; i++)
+        if (s->wl_buf[i] && __atomic_load_n(&s->wl_state[i], __ATOMIC_ACQUIRE) == 2)
+            n++;
+    return n;
+}
+
 static void wsi_wl_release(wsi_swapchain* s) {
     if (!s->surf || s->surf->kind != WSI_WAYLAND) return;
+    /* A compositor may still hold a buffer from the last commit. Freeing its
+     * backing memory here would corrupt the frame it is reading. */
+    uint64_t deadline = wsi_now_ns() + 250000000ull;
+    int held = wsi_wl_presented(s);
+    while (held && wsi_now_ns() < deadline) {
+        if (wsi_wl_pump(s->surf, 10) < 0) break;
+        held = wsi_wl_presented(s);
+    }
+    if (held && wsi_dbg_enabled())
+        fprintf(stderr, "vulkan_debug: Wayland: %d buffer(s) still held at swapchain destroy\n", held);
     for (uint32_t i = 0; i < s->n; i++)
         if (s->wl_buf[i]) { wl_buffer_destroy(s->wl_buf[i]); s->wl_buf[i] = NULL; }
     if (s->wl_map) { munmap(s->wl_map, s->wl_map_size); s->wl_map = NULL; }
