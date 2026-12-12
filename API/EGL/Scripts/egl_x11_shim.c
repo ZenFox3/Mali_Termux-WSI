@@ -1026,11 +1026,13 @@ static void slot_free(dmabuf_slot_t* sl, int with_gl) {
 }
 
 static void dmabuf_teardown(shim_surf* s, int with_gl) {
-    worker_stop(s);
+    /* Releases arrive through swl_on_release(), which takes s->mu. Wait before
+     * worker_stop() destroys the mutex, and before the AHB memory is freed. */
     if (s->kind == KIND_WL && s->wl) {
         int held = wl_wsi_wait_released(s->wl, 250);
         if (held) DBG("[shim] wayland: %d buffer(s) still held at teardown\n", held);
     }
+    worker_stop(s);
     if (with_gl && gl_state_loaded > 0) {
         if (s->app_fbo) GL.deleteFramebuffers(1, &s->app_fbo);
         if (s->app_tex) GL.deleteTextures(1, &s->app_tex);

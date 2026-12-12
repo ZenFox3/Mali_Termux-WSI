@@ -385,9 +385,9 @@ int wl_wsi_wait_frame(struct wl_wsi* w, int timeout_ms) {
     }
 }
 
-/* Dispatch releases after presentation has been stopped. The caller guarantees
- * that no other thread reads this display. Returns <0 on a protocol error. */
-static int wl_wsi_drain_stopped(struct wl_wsi* w, int timeout_ms) {
+/* Dispatch release events while the app thread still owns the queue read.
+ * The caller guarantees that no other thread reads this display. */
+static int wl_wsi_drain_once(struct wl_wsi* w, int timeout_ms) {
     int n = wl_display_dispatch_queue_pending(w->dpy, w->q);
     if (n < 0) return -1;
     if (n > 0) return n;
@@ -425,7 +425,7 @@ int wl_wsi_wait_released(struct wl_wsi* w, int timeout_ms) {
         if (!busy || w->dead) return busy;
         long left = end - mono_ms();
         if (left <= 0) return busy;
-        if (wl_wsi_drain_stopped(w, left < 20 ? (int)left : 20) < 0) return busy;
+        if (wl_wsi_drain_once(w, left < 20 ? (int)left : 20) < 0) return busy;
     }
 }
 
