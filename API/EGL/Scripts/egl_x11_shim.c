@@ -1029,6 +1029,7 @@ static void dmabuf_teardown(shim_surf* s, int with_gl) {
     /* Releases arrive through swl_on_release(), which takes s->mu. Wait before
      * worker_stop() destroys the mutex, and before the AHB memory is freed. */
     if (s->kind == KIND_WL && s->wl) {
+        wl_wsi_detach(s->wl);
         int held = wl_wsi_wait_released(s->wl, 250);
         if (held) DBG("[shim] wayland: %d buffer(s) still held at teardown\n", held);
     }

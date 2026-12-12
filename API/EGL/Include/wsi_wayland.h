@@ -34,6 +34,7 @@ int  wl_wsi_wait_frame(wl_wsi* w, int timeout_ms); /* block until previous frame
 int  wl_wsi_wait_released(wl_wsi* w, int timeout_ms); /* drain wl_buffer.release, 0 = all free */
 void wl_wsi_present(wl_wsi* w, int slot, int vsync);
 void wl_wsi_set_dead(wl_wsi* w);       /* wl_egl_window was destroyed */
+void wl_wsi_detach(wl_wsi* w);         /* attach NULL so the last buffer is released */
 void wl_wsi_stop(wl_wsi* w);           /* stops the thread, idempotent */
 void wl_wsi_destroy(wl_wsi* w);
 

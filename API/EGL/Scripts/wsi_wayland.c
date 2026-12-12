@@ -437,6 +437,20 @@ void wl_wsi_set_dead(struct wl_wsi* w) {
     pthread_mutex_unlock(&w->mu);
 }
 
+/* Drop the compositor's reference to the current buffer. A compositor keeps
+ * the last committed buffer attached until another commit replaces it, so a
+ * teardown that only waits for wl_buffer.release() would always time out. */
+void wl_wsi_detach(struct wl_wsi* w) {
+    if (!w) return;
+    pthread_mutex_lock(&w->mu);
+    if (!w->stop && !w->dead && w->sw) {
+        wl_surface_attach(w->sw, NULL, 0, 0);
+        wl_surface_commit(w->sw);
+        wl_display_flush(w->dpy);
+    }
+    pthread_mutex_unlock(&w->mu);
+}
+
 void wl_wsi_stop(struct wl_wsi* w) {
     if (!w) return;
     pthread_mutex_lock(&w->mu);

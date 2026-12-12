@@ -1249,6 +1249,12 @@ static void wsi_wl_release(wsi_swapchain* s) {
      * backing memory here would corrupt the frame it is reading. */
     uint64_t deadline = wsi_now_ns() + 250000000ull;
     int held = wsi_wl_presented(s);
+    if (held && sf->wl_sw) {
+        /* The last committed buffer stays attached until replaced. */
+        wl_surface_attach(sf->wl_sw, NULL, 0, 0);
+        wl_surface_commit(sf->wl_sw);
+        wl_display_flush(sf->wl_dpy);
+    }
     while (held && wsi_now_ns() < deadline) {
         if (wsi_wl_pump(s->surf, 10) < 0) break;
         held = wsi_wl_presented(s);
