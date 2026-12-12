@@ -31,6 +31,7 @@ void wl_wsi_free_buffer(wl_wsi* w, int slot);
 int  wl_wsi_start(wl_wsi* w);          /* thread only if SHIM_WL_THREAD=1 */
 int  wl_wsi_pump(wl_wsi* w, int timeout_ms);       /* app thread: read+dispatch our queue */
 int  wl_wsi_wait_frame(wl_wsi* w, int timeout_ms); /* block until previous frame callback */
+int  wl_wsi_wait_released(wl_wsi* w, int timeout_ms); /* drain wl_buffer.release, 0 = all free */
 void wl_wsi_present(wl_wsi* w, int slot, int vsync);
 void wl_wsi_set_dead(wl_wsi* w);       /* wl_egl_window was destroyed */
 void wl_wsi_stop(wl_wsi* w);           /* stops the thread, idempotent */

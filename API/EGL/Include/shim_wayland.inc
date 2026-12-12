@@ -46,10 +46,19 @@ static int swl_setup(shim_surf* s) {
     s->pend_w = s->pend_h = 0;
     s->wl = wl_wsi_create(G.wl_native, surf, swl_on_release, s);
     if (!s->wl) { DBG("[shim] wayland: wl_wsi_create failed (no linux-dmabuf?)\n"); return -1; }
-    if (!wl_wsi_format_ok(s->wl, swl_fourcc(s))) {
-        DBG("[shim] wayland: compositor does not accept fourcc 0x%x\n", swl_fourcc(s));
-        wl_wsi_destroy(s->wl); s->wl = NULL;
-        return -1;
+    uint32_t pref = swl_fourcc(s);
+    s->wl_fourcc = pref;
+    if (!wl_wsi_format_ok(s->wl, pref)) {
+        /* Dropping alpha keeps an opaque 32-bit window usable. */
+        uint32_t alt = (pref == 0x34325241u) ? 0x34325258u : 0;
+        if (alt && wl_wsi_format_ok(s->wl, alt)) {
+            DBG("[shim] wayland: fourcc 0x%x unsupported, using 0x%x\n", pref, alt);
+            s->wl_fourcc = alt;
+        } else {
+            DBG("[shim] wayland: compositor does not accept fourcc 0x%x\n", pref);
+            wl_wsi_destroy(s->wl); s->wl = NULL;
+            return -1;
+        }
     }
     wl_wsi_window_hook(s->wlwin, s, swl_on_resize, swl_on_destroy);
     DBG("[shim] Present: wl_buffer.release via private queue + event thread\n");
@@ -62,7 +71,8 @@ static void swl_teardown(shim_surf* s) {
 }
 
 static int swl_create_buf(shim_surf* s, int idx, int dfd, int w, int h, uint32_t stride) {
-    return wl_wsi_add_buffer(s->wl, idx, dfd, w, h, stride, swl_fourcc(s));
+    return wl_wsi_add_buffer(s->wl, idx, dfd, w, h, stride,
+                             s->wl_fourcc ? s->wl_fourcc : swl_fourcc(s));
 }
 
 /* Like acquire_slot(), but never holds s->mu while pumping:

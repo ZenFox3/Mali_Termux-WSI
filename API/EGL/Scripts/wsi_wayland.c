@@ -53,6 +53,7 @@ struct wl_wsi {
     int nf;
     struct wl_buffer* buf[MAXB];
     struct buf_ud ud[MAXB];
+    int released[MAXB];              /* 1 = compositor no longer owns the slot */
     struct wl_callback* frame;
     int frame_pending;
     pthread_mutex_t mu;
@@ -155,6 +156,7 @@ static const struct wl_registry_listener reg_l = { reg_global, reg_remove };
 static void buf_release(void* data, struct wl_buffer* b) {
     (void)b;
     struct buf_ud* u = data;
+    __atomic_store_n(&u->w->released[u->idx], 1, __ATOMIC_RELEASE);
     if (u->w->rel) u->w->rel(u->w->user, u->idx);
 }
 static const struct wl_buffer_listener buf_l = { buf_release };
@@ -187,6 +189,9 @@ int wl_wsi_add_buffer(struct wl_wsi* w, int slot, int dfd, int width, int height
 
     if (w->buf[slot]) { wl_buffer_destroy(w->buf[slot]); w->buf[slot] = NULL; }
     w->ud[slot].w = w; w->ud[slot].idx = slot; w->ud[slot].state = 0;
+    __atomic_store_n(&w->released[slot], 1, __ATOMIC_RELEASE);
+    WDBG("[shim-wl] buffer slot=%d %dx%d fourcc=0x%x stride=%u mod=0x%llx\n",
+         slot, width, height, fourcc, stride, (unsigned long long)mod);
 
     struct zwp_linux_buffer_params_v1* p = zwp_linux_dmabuf_v1_create_params(w->dmabuf);
     zwp_linux_buffer_params_v1_add(p, dfd, 0, 0, stride,
@@ -208,6 +213,7 @@ void wl_wsi_free_buffer(struct wl_wsi* w, int slot) {
     if (!w || slot < 0 || slot >= MAXB) return;
     struct wl_buffer* b = w->buf[slot];
     w->buf[slot] = NULL;
+    __atomic_store_n(&w->released[slot], 1, __ATOMIC_RELEASE);
     if (b) wl_buffer_destroy(b);
 }
 
@@ -230,6 +236,8 @@ void wl_wsi_present(struct wl_wsi* w, int slot, int vsync) {
     if (w->stop) { pthread_mutex_unlock(&w->mu); return; }
     if (w->dead || slot < 0 || slot >= MAXB || !w->buf[slot]) {
         pthread_mutex_unlock(&w->mu);
+        if (slot >= 0 && slot < MAXB)
+            __atomic_store_n(&w->released[slot], 1, __ATOMIC_RELEASE);
         if (w->rel) w->rel(w->user, slot);        /* do not leave the slot busy */
         return;
     }
@@ -244,10 +252,12 @@ void wl_wsi_present(struct wl_wsi* w, int slot, int vsync) {
         if (w->stop) { pthread_mutex_unlock(&w->mu); return; }
         if (w->dead) {
             pthread_mutex_unlock(&w->mu);
+            __atomic_store_n(&w->released[slot], 1, __ATOMIC_RELEASE);
             if (w->rel) w->rel(w->user, slot);
             return;
         }
     }
+    __atomic_store_n(&w->released[slot], 0, __ATOMIC_RELEASE);
     wl_surface_attach(w->sw, w->buf[slot], 0, 0);
     if (wl_proxy_get_version((struct wl_proxy*)w->sw) >= 4)
         wl_surface_damage_buffer(w->sw, 0, 0, INT32_MAX, INT32_MAX);
@@ -375,6 +385,50 @@ int wl_wsi_wait_frame(struct wl_wsi* w, int timeout_ms) {
     }
 }
 
+/* Dispatch releases after presentation has been stopped. The caller guarantees
+ * that no other thread reads this display. Returns <0 on a protocol error. */
+static int wl_wsi_drain_stopped(struct wl_wsi* w, int timeout_ms) {
+    int n = wl_display_dispatch_queue_pending(w->dpy, w->q);
+    if (n < 0) return -1;
+    if (n > 0) return n;
+
+    while (wl_display_prepare_read_queue(w->dpy, w->q) != 0)
+        if (wl_display_dispatch_queue_pending(w->dpy, w->q) < 0) return -1;
+
+    if (wl_display_flush(w->dpy) < 0 && errno != EAGAIN) {
+        wl_display_cancel_read(w->dpy);
+        return -1;
+    }
+
+    struct pollfd pf = { .fd = wl_display_get_fd(w->dpy), .events = POLLIN };
+    int r;
+    do { r = poll(&pf, 1, timeout_ms); } while (r < 0 && errno == EINTR);
+    if (r > 0 && (pf.revents & POLLIN)) {
+        if (wl_display_read_events(w->dpy) < 0) return -1;
+    } else {
+        wl_display_cancel_read(w->dpy);
+    }
+    n = wl_display_dispatch_queue_pending(w->dpy, w->q);
+    return n < 0 ? -1 : n;
+}
+
+/* Waits until the compositor released every attached buffer, up to timeout_ms.
+ * Returns the number of buffers still held, so teardown can log a leak. */
+int wl_wsi_wait_released(struct wl_wsi* w, int timeout_ms) {
+    if (!w) return 0;
+    long end = mono_ms() + timeout_ms;
+    for (;;) {
+        int busy = 0;
+        for (int i = 0; i < MAXB; i++)
+            if (w->buf[i] && !__atomic_load_n(&w->released[i], __ATOMIC_ACQUIRE))
+                busy++;
+        if (!busy || w->dead) return busy;
+        long left = end - mono_ms();
+        if (left <= 0) return busy;
+        if (wl_wsi_drain_stopped(w, left < 20 ? (int)left : 20) < 0) return busy;
+    }
+}
+
 void wl_wsi_set_dead(struct wl_wsi* w) {
     if (!w) return;
     pthread_mutex_lock(&w->mu);
@@ -452,6 +506,9 @@ struct wl_wsi* wl_wsi_create(void* dpy, void* surface, wl_wsi_release_fn rel, vo
     wl_proxy_set_queue((struct wl_proxy*)w->sw, w->q);
 
     WDBG("[shim-wl] dmabuf v%u, %d formats\n", w->dmabuf_ver, w->nf);
+    for (int i = 0; i < w->nf; i++)
+        WDBG("[shim-wl]   fourcc=0x%x linear=%d implicit=%d\n",
+             w->fmts[i].fourcc, w->fmts[i].linear, w->fmts[i].implicit);
     return w;
 fail:
     wsi_free(w);

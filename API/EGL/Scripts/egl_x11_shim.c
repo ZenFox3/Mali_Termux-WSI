@@ -311,6 +311,7 @@ typedef struct shim_surf {
     int pend_w, pend_h;
     int kind;                 /* KIND_X11 / KIND_WL */
     void *wl, *wlwin;         /* wl_wsi*, wl_egl_window* */
+    uint32_t wl_fourcc;       /* format actually accepted by the compositor */
 
     /* GBM path */
     int is_gbm, gbm_ok, gcur, ngsl;
@@ -1026,6 +1027,10 @@ static void slot_free(dmabuf_slot_t* sl, int with_gl) {
 
 static void dmabuf_teardown(shim_surf* s, int with_gl) {
     worker_stop(s);
+    if (s->kind == KIND_WL && s->wl) {
+        int held = wl_wsi_wait_released(s->wl, 250);
+        if (held) DBG("[shim] wayland: %d buffer(s) still held at teardown\n", held);
+    }
     if (with_gl && gl_state_loaded > 0) {
         if (s->app_fbo) GL.deleteFramebuffers(1, &s->app_fbo);
         if (s->app_tex) GL.deleteTextures(1, &s->app_tex);
