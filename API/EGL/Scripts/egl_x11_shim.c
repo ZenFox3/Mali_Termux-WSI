@@ -1599,7 +1599,9 @@ static void dmabuf_swap(shim_surf* s) {
         int pw = __atomic_load_n(&s->pend_w, __ATOMIC_RELAXED);
         int ph = __atomic_load_n(&s->pend_h, __ATOMIC_RELAXED);
         if (pw > 0 && ph > 0 && (pw != s->w || ph != s->h)) {
-            if (dmabuf_resize(s, pw, ph) < 0 || s->kind != KIND_WL) return;
+            if (dmabuf_resize(s, pw, ph) < 0) return;
+            /* Wayland: keep going and present this frame into the new buffers.
+             * Returning here left the surface detached for the whole drag. */
         }
     }
 
