@@ -48,14 +48,21 @@ static int swl_setup(shim_surf* s) {
     if (!s->wl) { DBG("[shim] wayland: wl_wsi_create failed (no linux-dmabuf?)\n"); return -1; }
     uint32_t pref = swl_fourcc(s);
     s->wl_fourcc = pref;
-    if (!wl_wsi_format_ok(s->wl, pref)) {
+    const char* fs = getenv("SHIM_WL_FORCE_SHM");
+    if ((fs && atoi(fs)) || !wl_wsi_format_ok(s->wl, pref)) {
         /* Dropping alpha keeps an opaque 32-bit window usable. */
         uint32_t alt = (pref == 0x34325241u) ? 0x34325258u : 0;
-        if (alt && wl_wsi_format_ok(s->wl, alt)) {
-            DBG("[shim] wayland: fourcc 0x%x unsupported, using 0x%x\n", pref, alt);
-            s->wl_fourcc = alt;
-        } else {
-            DBG("[shim] wayland: compositor does not accept fourcc 0x%x\n", pref);
+        if (!(fs && atoi(fs))) {
+            if (alt && wl_wsi_format_ok(s->wl, alt)) {
+                DBG("[shim] wayland: fourcc 0x%x unsupported, using 0x%x\n", pref, alt);
+                s->wl_fourcc = alt;
+            }
+        }
+        if (wl_wsi_has_shm(s->wl)) {
+            s->wl_shm = 1;
+            DBG("[shim] wayland: using wl_shm CPU fallback\n");
+        } else if (!wl_wsi_format_ok(s->wl, s->wl_fourcc)) {
+            DBG("[shim] wayland: no usable dmabuf format and no wl_shm\n");
             wl_wsi_destroy(s->wl); s->wl = NULL;
             return -1;
         }

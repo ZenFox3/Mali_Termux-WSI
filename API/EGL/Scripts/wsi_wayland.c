@@ -22,6 +22,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
@@ -48,6 +51,11 @@ struct wl_wsi {
     struct wl_surface* sw;            /* wrapper on q */
     struct wl_registry* reg;
     struct zwp_linux_dmabuf_v1* dmabuf;
+    struct wl_shm*              shm;
+    void*                       shm_map;
+    size_t                      shm_size;
+    uint32_t                    shm_stride;
+    int                         shm_n;
     uint32_t dmabuf_ver;
     struct fmt_ent fmts[MAXF];
     int nf;
@@ -146,6 +154,8 @@ static void reg_global(void* d, struct wl_registry* r, uint32_t name,
         w->dmabuf = wl_registry_bind(r, name, &zwp_linux_dmabuf_v1_interface, v);
         w->dmabuf_ver = v;
         zwp_linux_dmabuf_v1_add_listener(w->dmabuf, &dmabuf_l, w);
+    } else if (!strcmp(iface, wl_shm_interface.name) && !w->shm) {
+        w->shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
     }
 }
 static void reg_remove(void* d, struct wl_registry* r, uint32_t n) { (void)d; (void)r; (void)n; }
@@ -206,6 +216,62 @@ int wl_wsi_add_buffer(struct wl_wsi* w, int slot, int dfd, int width, int height
         WDBG("[shim-wl] dmabuf buffer rejected (slot %d, mod 0x%llx)\n", slot, (unsigned long long)mod);
         return -1;
     }
+    return 0;
+}
+
+int wl_wsi_has_dmabuf(struct wl_wsi* w) { return w && w->dmabuf; }
+int wl_wsi_has_shm(struct wl_wsi* w) { return w && w->shm; }
+
+int wl_wsi_shm_setup(struct wl_wsi* w, int n, int width, int height,
+                     uint32_t stride, uint32_t fourcc, void** maps) {
+    if (!w || !w->shm || n <= 0 || n > MAXB || width <= 0 || height <= 0 ||
+        stride < (uint32_t)width * 4u || !maps)
+        return -1;
+    if (w->shm_map) return -1;
+
+    size_t row = stride, total = row * (size_t)height * (size_t)n;
+    int fd = (int)syscall(SYS_memfd_create, "udroid-wl-shm", 1 /* MFD_CLOEXEC */);
+    if (fd < 0) {
+        char t[] = "/tmp/udroid-wl-shm-XXXXXX";
+        fd = mkstemp(t);
+        if (fd >= 0) unlink(t);
+    }
+    if (fd < 0) return -1;
+    if (ftruncate(fd, (off_t)total)) { close(fd); return -1; }
+    void* map = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) { close(fd); return -1; }
+
+    struct wl_shm_pool* pool = wl_shm_create_pool(w->shm, fd, (int32_t)total);
+    if (!pool) { munmap(map, total); close(fd); return -1; }
+
+    for (int i = 0; i < n; i++) {
+        struct wl_buffer* b = wl_shm_pool_create_buffer(
+            pool, (int32_t)(row * (size_t)height * (size_t)i),
+            width, height, (int32_t)stride, fourcc);
+        if (!b) {
+            for (int k = 0; k < i; k++) { wl_buffer_destroy(w->buf[k]); w->buf[k] = NULL; }
+            wl_shm_pool_destroy(pool);
+            munmap(map, total);
+            close(fd);
+            return -1;
+        }
+        w->buf[i] = b;
+        w->ud[i].w = w; w->ud[i].idx = i; w->ud[i].state = 1;
+        __atomic_store_n(&w->released[i], 1, __ATOMIC_RELEASE);
+        wl_buffer_add_listener(b, &buf_l, &w->ud[i]);
+        maps[i] = (uint8_t*)map + row * (size_t)height * (size_t)i;
+    }
+    wl_shm_pool_destroy(pool);
+    /* The fd is sent with SCM_RIGHTS at flush; keep it open until then. */
+    wl_display_flush(w->dpy);
+    close(fd);
+    w->shm_map = map;
+    w->shm_size = total;
+    w->shm_stride = stride;
+    w->shm_n = n;
+    wl_display_flush(w->dpy);
+    WDBG("[shim-wl] shm pool %dx%d n=%d stride=%u fourcc=0x%x\n",
+         width, height, n, stride, fourcc);
     return 0;
 }
 
@@ -469,6 +535,8 @@ void wl_wsi_stop(struct wl_wsi* w) {
 static void wsi_free(struct wl_wsi* w) {
     for (int i = 0; i < MAXB; i++) if (w->buf[i]) wl_buffer_destroy(w->buf[i]);
     if (w->frame) wl_callback_destroy(w->frame);
+    if (w->shm_map) munmap(w->shm_map, w->shm_size);
+    if (w->shm) wl_shm_destroy(w->shm);
     if (w->sw) wl_proxy_wrapper_destroy(w->sw);
     if (w->dmabuf) zwp_linux_dmabuf_v1_destroy(w->dmabuf);
     if (w->reg) wl_registry_destroy(w->reg);
@@ -512,7 +580,10 @@ struct wl_wsi* wl_wsi_create(void* dpy, void* surface, wl_wsi_release_fn rel, vo
     w->reg = wl_display_get_registry(w->dw);
     wl_registry_add_listener(w->reg, &reg_l, w);
     if (wl_display_roundtrip_queue(w->dpy, w->q) < 0) goto fail;   /* globals */
-    if (!w->dmabuf) { WDBG("[shim-wl] zwp_linux_dmabuf_v1 missing\n"); goto fail; }
+    if (!w->dmabuf && !w->shm) {
+        WDBG("[shim-wl] neither zwp_linux_dmabuf_v1 nor wl_shm is available\n");
+        goto fail;
+    }
     if (wl_display_roundtrip_queue(w->dpy, w->q) < 0) goto fail;   /* format/modifier */
 
     w->sw = wl_proxy_create_wrapper(surface);

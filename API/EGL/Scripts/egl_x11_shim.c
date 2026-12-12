@@ -210,6 +210,7 @@ typedef struct {
     void (*deleteTextures)(int, const unsigned*);
     void (*bindTexture)(unsigned, unsigned);
     void (*texImage2D)(unsigned, int, int, int, int, int, unsigned, unsigned, const void*);
+    void (*readPixels)(int, int, int, int, unsigned, unsigned, void*);
     void (*texParameteri)(unsigned, unsigned, int);
     void (*genFramebuffers)(int, unsigned*);
     void (*deleteFramebuffers)(int, const unsigned*);
@@ -282,6 +283,8 @@ typedef struct shim_surf {
     /* dmabuf path */
     int releasing;   /* Claimed by a single teardown */
     int dmabuf_inited, dmabuf_failed, no_idle, swz, fmt;
+    int wl_shm;                       /* wl_shm CPU-copy fallback */
+    void* shm_map[MAX_BUFFERS];       /* one writable mapping per slot */
     dmabuf_slot_t slots[MAX_BUFFERS];
     int current_slot;
     uint32_t present_serial;
@@ -548,6 +551,7 @@ static int gl_load(void) {
 #define L(f, sym) do { *(void**)&GL.f = glp(sym); if (!GL.f) { DBG("[shim] Missing GL symbol: %s\n", sym); miss++; } } while (0)
     L(genTextures, "glGenTextures"); L(deleteTextures, "glDeleteTextures");
     L(bindTexture, "glBindTexture"); L(texImage2D, "glTexImage2D"); L(texParameteri, "glTexParameteri");
+    L(readPixels, "glReadPixels");
     L(genFramebuffers, "glGenFramebuffers"); L(deleteFramebuffers, "glDeleteFramebuffers");
     L(bindFramebuffer, "glBindFramebuffer"); L(framebufferTexture2D, "glFramebufferTexture2D");
     L(checkFramebufferStatus, "glCheckFramebufferStatus");
@@ -1051,6 +1055,8 @@ static void dmabuf_teardown(shim_surf* s, int with_gl) {
     for (int i = 0; i < s->nbuf; i++) slot_free(&s->slots[i], with_gl);
     if (s->kind == KIND_WL) {
         swl_teardown(s);
+        s->wl_shm = 0;
+        memset(s->shm_map, 0, sizeof s->shm_map);
     } else {
         if (s->se && s->sec) { xcb_unregister_for_special_event(s->sec, s->se); s->se = NULL; }
         if (s->ec) { xcb_disconnect(s->ec); s->ec = NULL; }
@@ -1354,7 +1360,72 @@ static int app_tex_afbc(shim_surf* s, void* (*get_cb)(void*),
     return 1;
 }
 
+static int dmabuf_build_shm(shim_surf* s) {
+    int argb = (s->depth == 32) && !getenv("SHIM_OPAQUE");
+
+    GL.genTextures(1, &s->app_tex);
+    GL.bindTexture(C_TEXTURE_2D, s->app_tex);
+    GL.texImage2D(C_TEXTURE_2D, 0, C_RGBA8, s->w, s->h, 0, C_RGBA, C_UBYTE, NULL);
+    GL.texParameteri(C_TEXTURE_2D, C_MIN_FILTER, C_NEAREST);
+    GL.texParameteri(C_TEXTURE_2D, C_MAG_FILTER, C_NEAREST);
+    GL.texParameteri(C_TEXTURE_2D, C_WRAP_S, C_CLAMP_EDGE);
+    GL.texParameteri(C_TEXTURE_2D, C_WRAP_T, C_CLAMP_EDGE);
+    GL.genRenderbuffers(1, &s->app_rbo);
+    GL.bindRenderbuffer(C_RENDERBUFFER, s->app_rbo);
+    GL.renderbufferStorage(C_RENDERBUFFER, C_DEPTH24_STENCIL8, s->w, s->h);
+    GL.genFramebuffers(1, &s->app_fbo);
+    GL.bindFramebuffer(C_FRAMEBUFFER, s->app_fbo);
+    GL.framebufferTexture2D(C_FRAMEBUFFER, C_COLOR_ATT0, C_TEXTURE_2D, s->app_tex, 0);
+    GL.framebufferRenderbuffer(C_FRAMEBUFFER, C_DEPTH_STENCIL_ATT, C_RENDERBUFFER, s->app_rbo);
+    if (GL.checkFramebufferStatus(C_FRAMEBUFFER) != C_FB_COMPLETE) {
+        DBG("[shim] shm: Application FBO incomplete\n");
+        return -1;
+    }
+
+    static const float quad[8] = { -1, -1, 1, -1, -1, 1, 1, 1 };
+    GL.genVertexArrays(1, &s->vao);
+    GL.bindVertexArray(s->vao);
+    GL.genBuffers(1, &s->vbo);
+    GL.bindBuffer(C_ARRAY_BUFFER, s->vbo);
+    GL.bufferData(C_ARRAY_BUFFER, sizeof quad, quad, C_STATIC_DRAW);
+    GL.enableVertexAttribArray(0);
+    GL.vertexAttribPointer(0, 2, C_FLOAT, 0, 0, NULL);
+
+    uint32_t stride = (uint32_t)s->w * 4u;
+    /* wl_shm uses WL_SHM_FORMAT_* enum values, not DRM fourccs. */
+    uint32_t fourcc = argb ? 0u /* ARGB8888 */ : 1u /* XRGB8888 */;
+    s->wl_fourcc = fourcc;
+    if (wl_wsi_shm_setup(s->wl, s->nbuf, s->w, s->h, stride, fourcc, s->shm_map)) {
+        DBG("[shim] shm: wl_shm_setup failed\n");
+        return -1;
+    }
+
+    for (int i = 0; i < s->nbuf; i++) {
+        dmabuf_slot_t* sl = &s->slots[i];
+        GL.genTextures(1, &sl->tex);
+        GL.bindTexture(C_TEXTURE_2D, sl->tex);
+        GL.texImage2D(C_TEXTURE_2D, 0, C_RGBA8, s->w, s->h, 0, C_RGBA, C_UBYTE, NULL);
+        GL.texParameteri(C_TEXTURE_2D, C_MIN_FILTER, C_NEAREST);
+        GL.texParameteri(C_TEXTURE_2D, C_MAG_FILTER, C_NEAREST);
+        GL.genFramebuffers(1, &sl->fbo);
+        GL.bindFramebuffer(C_FRAMEBUFFER, sl->fbo);
+        GL.framebufferTexture2D(C_FRAMEBUFFER, C_COLOR_ATT0, C_TEXTURE_2D, sl->tex, 0);
+        if (GL.checkFramebufferStatus(C_FRAMEBUFFER) != C_FB_COMPLETE) {
+            DBG("[shim] shm: slot %d FBO incomplete\n", i);
+            return -1;
+        }
+    }
+    s->fmt = 5;               /* logical BGRA; the blit shader emits RGB(A) */
+    s->swz = 0;
+    s->prog = build_blit_program(0, argb);
+    if (!s->prog) return -1;
+    DBG("[shim] shm: CPU fallback active (%dx%d, %d buffers, fourcc 0x%x)\n",
+        s->w, s->h, s->nbuf, fourcc);
+    return 0;
+}
+
 static int dmabuf_build(shim_surf* s) {
+    if (s->wl_shm) return dmabuf_build_shm(s);
     void* (*create_img)(void*, void*, unsigned, void*, const int*) = rsym("eglCreateImageKHR");
     void* (*get_cb)(void*) = G.gpa ? (void* (*)(void*))G.gpa("eglGetNativeClientBufferANDROID") : NULL;
     void (*img_target)(unsigned, void*) =
@@ -1573,6 +1644,18 @@ static void dmabuf_swap(shim_surf* s) {
     GL.bindVertexArray(s->vao);
     GL.drawArrays(C_TRI_STRIP, 0, 4);
     gl_restore(&st);
+
+    if (s->wl_shm && s->shm_map[k] && GL.readPixels) {
+        GL.bindFramebuffer(C_FRAMEBUFFER, sl->fbo);
+        GL.readPixels(0, 0, s->w, s->h, C_RGBA, C_UBYTE, s->shm_map[k]);
+        uint8_t* px = (uint8_t*)s->shm_map[k];
+        size_t count = (size_t)s->w * (size_t)s->h;
+        int opaque = (s->depth != 32) || getenv("SHIM_OPAQUE");
+        for (size_t i = 0; i < count; i++, px += 4) {
+            uint8_t r = px[0]; px[0] = px[2]; px[2] = r;
+            if (opaque) px[3] = 255;
+        }
+    }
 
     void* sync = NULL;
     int ffd = -1;

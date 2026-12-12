@@ -24,6 +24,11 @@ void wl_wsi_window_unhook(void* win, void* user);
 wl_wsi* wl_wsi_create(void* wl_display, void* wl_surface,
                       wl_wsi_release_fn rel, void* user);
 int  wl_wsi_format_ok(wl_wsi* w, uint32_t fourcc);
+int  wl_wsi_has_dmabuf(wl_wsi* w);
+int  wl_wsi_has_shm(wl_wsi* w);
+/* Creates n wl_shm buffers and returns one writable mapping per slot. */
+int  wl_wsi_shm_setup(wl_wsi* w, int n, int width, int height,
+                      uint32_t stride, uint32_t fourcc, void** maps);
 /* Takes ownership of dfd (always closes it). 0 = OK */
 int  wl_wsi_add_buffer(wl_wsi* w, int slot, int dfd, int width, int height,
                        uint32_t stride, uint32_t fourcc);
