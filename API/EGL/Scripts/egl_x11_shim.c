@@ -4040,6 +4040,13 @@ EXPORT void* eglGetProcAddress(const char* name) {
     }
     if (shim_init() || !G.gpa) return NULL;
     void* r = G.gpa(name);
+    if (!r) {
+        /* Desktop-only entry points (for example glInvalidateTexImage) are
+         * exported by libGL, not by the Mali ES driver. */
+        void* h = dlopen("libGL.so.1", RTLD_NOW | RTLD_NOLOAD);
+        if (!h) h = dlopen("libGL.so", RTLD_NOW | RTLD_NOLOAD);
+        if (h) r = dlsym(h, name);
+    }
     if (!r) DBG("[shim] getproc MISS %s\n", name);
     return r;
 }
