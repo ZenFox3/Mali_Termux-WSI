@@ -1247,6 +1247,7 @@ static void wsi_wl_release(wsi_swapchain* s) {
     if (!s->surf || s->surf->kind != WSI_WAYLAND) return;
     /* A compositor may still hold a buffer from the last commit. Freeing its
      * backing memory here would corrupt the frame it is reading. */
+    wsi_surface* sf = s->surf;
     uint64_t deadline = wsi_now_ns() + 250000000ull;
     int held = wsi_wl_presented(s);
     if (held && sf->wl_sw) {
