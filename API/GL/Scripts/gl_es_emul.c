@@ -1172,6 +1172,62 @@ static void gl_strip_depth_layout(char* b, size_t n) {
     }
 }
 
+/* ES 3.20 does not allow layout(offset=N) on uniform-block members. std140
+ * already determines the offsets, so drop just that qualifier and keep any
+ * other layout tokens (for example std140 and binding). */
+static size_t gl_strip_offset_layout(char* b, size_t n) {
+    for (size_t i = 0; i + 6 < n; i++) {
+        if (memcmp(b + i, "layout", 6) || (i && gl_idch(b[i - 1]))) continue;
+        size_t j = i + 6;
+        while (j < n && s1d_ws(b[j])) j++;
+        if (j >= n || b[j] != '(') continue;
+        size_t open = j, close = open + 1;
+        int depth = 1;
+        while (close < n && depth) {
+            if (b[close] == '(') depth++;
+            else if (b[close] == ')') depth--;
+            if (depth) close++;
+        }
+        if (close >= n) continue;
+
+        int has_offset = 0;
+        for (size_t k = open + 1; k + 6 <= close; k++)
+            if (!memcmp(b + k, "offset", 6) && (k == open + 1 || !gl_idch(b[k - 1])))
+                { has_offset = 1; break; }
+        if (!has_offset) { i = close; continue; }
+
+        char keep[512];
+        size_t kn = 0, start = open + 1;
+        for (size_t k = open + 1; k <= close; k++) {
+            if (k != close && b[k] != ',') continue;
+            size_t a = start, z = k;
+            while (a < z && s1d_ws(b[a])) a++;
+            while (z > a && s1d_ws(b[z - 1])) z--;
+            int is_offset = (z - a >= 6 && !memcmp(b + a, "offset", 6) &&
+                             (z - a == 6 || s1d_ws(b[a + 6]) || b[a + 6] == '='));
+            if (!is_offset && z > a) {
+                if (kn && kn + 1 < sizeof keep) keep[kn++] = ',';
+                if (kn + (z - a) < sizeof keep) {
+                    memcpy(keep + kn, b + a, z - a);
+                    kn += z - a;
+                }
+            }
+            start = k + 1;
+        }
+        if (!kn) {
+            for (size_t z = i; z <= close; z++) b[z] = ' ';
+        } else {
+            size_t old = close - open - 1;
+            memmove(b + open + 1 + kn, b + close, n - close);
+            memcpy(b + open + 1, keep, kn);
+            n = n - old + kn;
+            i = open + 1 + kn;
+        }
+    }
+    b[n] = 0;
+    return n;
+}
+
 static char* gl_expand_paste(const char* src);
 static char* ts_wrap(char* s);
   
@@ -1246,6 +1302,7 @@ static char* glsl_to_es(const char* src) {
         gl_rep_word(body, bn, "texture2DProj", "textureProj  ");
         { char* w = ts_wrap(body); if (w != body) { free(body); body = w; bn = strlen(w); } }
         gl_strip_depth_layout(body, bn);
+        bn = gl_strip_offset_layout(body, bn);
         if (gl_word(body, bn, "gl_Position")) {
             body[bn] = 0;
             char* pe = gl_expand_paste(body);

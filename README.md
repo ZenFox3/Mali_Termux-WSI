@@ -1474,6 +1474,7 @@ without an EGL X11 platform in the driver.
 | `SHIM_STALL_MS=<ms>` | Force VSYNC pacing once a swap or fence wait takes this long (default 250, `0` disables) |
 | `SHIM_WAYLAND=1` | `eglGetDisplay` returns the Wayland platform display |
 | `SHIM_WL_ALPHA=1` | Wayland surfaces use ARGB8888 instead of XRGB8888 |
+| `SHIM_WL_FORCE_SHM=1` | Wayland: force the wl_shm CPU path even when dmabuf is available |
 | `SHIM_NO_CONFIGURE=1` | Do not send the synthetic ConfigureNotify (X11) |
 | `EGL_API=GL\|GL_ES` | Restrict the client API exposed by configs and `eglQueryString` |
 | `SHIM_LIBGL` | Full path of the `libGL` used for desktop GL emulation |
@@ -1484,6 +1485,11 @@ without an EGL X11 platform in the driver.
 - **Platforms:** `EGL_PLATFORM_X11_EXT`, `EGL_PLATFORM_XCB_EXT`,
   `EGL_PLATFORM_GBM_KHR`, `EGL_PLATFORM_WAYLAND_KHR`, surfaceless and device. The Mali driver is
   loaded lazily through SPHAL and every other call is forwarded to it.
+- **Wayland:** `zwp_linux_dmabuf_v1` is bound at v4 when available and its
+  format table is parsed; only linear buffers are used because the shim
+  allocates linear `AHardwareBuffer`s. If the compositor offers no usable
+  dmabuf format, or `SHIM_WL_FORCE_SHM=1` is set, the surface falls back to
+  `wl_shm` and copies each completed frame with `glReadPixels`.
 - **Window surfaces:** the application renders into an offscreen FBO.
   On swap, a GPU pass flips Y (and swizzles if needed) into one of N
   `AHardwareBuffer`s, which are shared as DRI3 pixmaps and EGLImages.
@@ -1558,6 +1564,7 @@ Path: `API/drm`
 A kernel-less `libdrm.so.2`. Buffers are backed by `AHardwareBuffer`, and
 the KMS side (one CRTC, one connector, one plane) is emulated in
 userspace. It lets DRM/KMS and GBM applications run without `/dev/dri`.
+`API/drm/Sinks/libdrm_ahb_log.c` is a reference sink that logs flips.
 
 ### Layout
 
