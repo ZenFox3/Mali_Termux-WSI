@@ -268,6 +268,10 @@ typedef struct {
     int busy;
 } dmabuf_slot_t;
 
+/* Slot backing retired by a resize: the compositor may still be displaying it,
+ * so the AHB/EGLImage/GL objects are freed only from wl_buffer.release. */
+typedef struct stale_slot { dmabuf_slot_t sl; struct stale_slot* next; } stale_slot;
+
 typedef struct shim_surf {
     uint32_t magic;
     struct shim_surf* next;
@@ -285,12 +289,24 @@ typedef struct shim_surf {
     int dmabuf_inited, dmabuf_failed, no_idle, swz, fmt;
     int wl_shm;                       /* wl_shm CPU-copy fallback */
     int keep_attached;                /* resizing: leave the old buffer attached */
+    int want_lazy;                    /* resize: build slot 0, rest on demand */
+    int slot_fmt;                     /* format used by lazily built slots */
+    int prog_swz, prog_argb;          /* inputs of the cached blit program */
+    void* (*bs_get_cb)(void*);
+    void* (*bs_create)(void*, void*, unsigned, void*, const int*);
+    void  (*bs_img_target)(unsigned, void*);
     void* shm_map[MAX_BUFFERS];       /* one writable mapping per slot */
     dmabuf_slot_t slots[MAX_BUFFERS];
+    stale_slot* stale[MAX_BUFFERS];   /* per-slot FIFO, freed on release */
     int current_slot;
     uint32_t present_serial;
     GLuint app_tex, app_fbo, app_rbo, prog, vao, vbo;
     void *app_ab, *app_img;
+    /* Resize: the frame the app already rendered lives in the old target. It is
+     * presented once, then replaced by a fresh target at the new size. */
+    GLuint prev_tex, prev_fbo, prev_rbo;
+    void *prev_ab, *prev_img;
+    int use_prev;
     xcb_special_event_t* se;
     uint32_t eid;
     int tear_hint;   /* 0 = DEFAULT */
@@ -847,6 +863,7 @@ static void present_slot(shim_surf* s, int slot) {
     xcb_flush(G.xc);
 }
 
+static void slot_free(dmabuf_slot_t* sl, int with_gl);
 #include "shim_wayland.inc"
 
 static void* present_worker(void* arg) {
@@ -977,7 +994,10 @@ static void worker_stop(shim_surf* s) {
     pthread_cond_broadcast(&s->cv_job);
     pthread_cond_broadcast(&s->cv_free);
     pthread_mutex_unlock(&s->mu);
-    if (s->kind == KIND_WL && s->wl) wl_wsi_stop(s->wl);   /* wakes present() and stops the event thread */
+    /* Do not stop the wl_wsi here: on resize it is kept alive and must keep
+     * presenting. Only stop its event thread while this worker is gone;
+     * wl_wsi_destroy() stops the connection when the surface really goes away. */
+    if (s->kind == KIND_WL && s->wl) wl_wsi_stop_thread(s->wl);
     pthread_join(s->th, NULL);
     if (s->ev_started) {
         char c = 1; (void)!write(s->wake[1], &c, 1);
@@ -1030,6 +1050,22 @@ static void slot_free(dmabuf_slot_t* sl, int with_gl) {
     memset(sl, 0, sizeof *sl);
 }
 
+/* Drop the one-frame render target kept across a resize. */
+static void app_prev_free(shim_surf* s) {
+    if (!s->use_prev && !s->prev_tex && !s->prev_fbo && !s->prev_rbo) return;
+    if (s->prev_fbo) GL.deleteFramebuffers(1, &s->prev_fbo);
+    if (s->prev_tex) GL.deleteTextures(1, &s->prev_tex);
+    if (s->prev_rbo) GL.deleteRenderbuffers(1, &s->prev_rbo);
+    if (s->prev_img) {
+        unsigned (*di)(void*, void*) = rsym("eglDestroyImageKHR");
+        if (di) di(G.dpy, s->prev_img);
+    }
+    if (s->prev_ab && ahb_release) ahb_release(s->prev_ab);
+    s->prev_tex = s->prev_fbo = s->prev_rbo = 0;
+    s->prev_ab = s->prev_img = NULL;
+    s->use_prev = 0;
+}
+
 static void dmabuf_teardown(shim_surf* s, int with_gl) {
     /* Releases arrive through swl_on_release(), which takes s->mu. Wait before
      * worker_stop() destroys the mutex, and before the AHB memory is freed. */
@@ -1039,7 +1075,7 @@ static void dmabuf_teardown(shim_surf* s, int with_gl) {
         if (held) DBG("[shim] wayland: %d buffer(s) still held at teardown\n", held);
     }
     worker_stop(s);
-    if (with_gl && gl_state_loaded > 0) {
+    if (with_gl && gl_state_loaded > 0 && !(s->keep_attached && !s->wl_shm)) {
         if (s->app_fbo) GL.deleteFramebuffers(1, &s->app_fbo);
         if (s->app_tex) GL.deleteTextures(1, &s->app_tex);
         if (s->app_rbo) GL.deleteRenderbuffers(1, &s->app_rbo);
@@ -1047,27 +1083,37 @@ static void dmabuf_teardown(shim_surf* s, int with_gl) {
         if (s->vao) GL.deleteVertexArrays(1, &s->vao);
         if (s->vbo) GL.deleteBuffers(1, &s->vbo);
     }
+    if (!s->keep_attached) app_prev_free(s);
     if (s->app_img) {
         unsigned (*di)(void*, void*) = rsym("eglDestroyImageKHR");
         if (di) di(G.dpy, s->app_img);
         s->app_img = NULL;
     }
     if (s->app_ab && ahb_release) { ahb_release(s->app_ab); s->app_ab = NULL; }
-    for (int i = 0; i < s->nbuf; i++) slot_free(&s->slots[i], with_gl);
-    if (s->kind == KIND_WL) {
+    int wl_keep = (s->kind == KIND_WL && s->keep_attached && s->wl);
+    if (wl_keep) {
+        /* Hand the old slots to the wsi layer: buffers the compositor still
+         * owns keep their AHB/EGLImage/GL objects until wl_buffer.release. */
+        wl_wsi_drop_buffers(s->wl);
+        memset(s->shm_map, 0, sizeof s->shm_map);
+    } else if (s->kind == KIND_WL) {
+        for (int i = 0; i < s->nbuf; i++) slot_free(&s->slots[i], with_gl);
         swl_teardown(s);
         s->wl_shm = 0;
         memset(s->shm_map, 0, sizeof s->shm_map);
     } else {
+        for (int i = 0; i < s->nbuf; i++) slot_free(&s->slots[i], with_gl);
         if (s->se && s->sec) { xcb_unregister_for_special_event(s->sec, s->se); s->se = NULL; }
         if (s->ec) { xcb_disconnect(s->ec); s->ec = NULL; }
         s->sec = NULL; s->ev_active = 0;
         xcb_flush(G.xc);
     }
-    s->app_fbo = s->app_tex = s->app_rbo = s->prog = s->vao = s->vbo = 0;
+    if (!(s->keep_attached && !s->wl_shm))
+        s->app_fbo = s->app_tex = s->app_rbo = s->prog = s->vao = s->vbo = 0;
     s->dmabuf_inited = 0;
     s->current_slot = 0;
     s->no_idle = 0;
+    s->want_lazy = 0;
 }
 
 static unsigned compile_sh(unsigned type, const char* src) {
@@ -1315,6 +1361,18 @@ fail:
     return -1;
 }
 
+/* Allocate one slot on first use after a resize. Returns 0 if usable. */
+static int ensure_slot(shim_surf* s, int idx) {
+    if (s->slots[idx].fbo) return 0;
+    if (!s->bs_create || !s->bs_img_target) return -1;
+    gl_saved st;
+    gl_save(&st);
+    int r = build_slot(s, idx, s->slot_fmt, 0, s->bs_get_cb,
+                       s->bs_create, s->bs_img_target);
+    gl_restore(&st);
+    return r;
+}
+
 static int app_tex_afbc(shim_surf* s, void* (*get_cb)(void*),
                         void* (*create_img)(void*, void*, unsigned, void*, const int*),
                         void (*img_target)(unsigned, void*)) {
@@ -1435,8 +1493,9 @@ static int dmabuf_build(shim_surf* s) {
         DBG("[shim] dmabuf: Missing eglCreateImageKHR / glEGLImageTargetTexture2DOES\n");
         return -1;
     }
+    s->bs_get_cb = get_cb; s->bs_create = create_img; s->bs_img_target = img_target;
 
-    GL.genTextures(1, &s->app_tex);
+    if (!s->app_tex) GL.genTextures(1, &s->app_tex);
     GL.bindTexture(C_TEXTURE_2D, s->app_tex);
     const char* af = getenv("SHIM_AFBC");
     if (!(af && atoi(af) && app_tex_afbc(s, get_cb, create_img, img_target)))
@@ -1445,10 +1504,10 @@ static int dmabuf_build(shim_surf* s) {
     GL.texParameteri(C_TEXTURE_2D, C_MAG_FILTER, C_NEAREST);
     GL.texParameteri(C_TEXTURE_2D, C_WRAP_S, C_CLAMP_EDGE);
     GL.texParameteri(C_TEXTURE_2D, C_WRAP_T, C_CLAMP_EDGE);
-    GL.genRenderbuffers(1, &s->app_rbo);
+    if (!s->app_rbo) GL.genRenderbuffers(1, &s->app_rbo);
     GL.bindRenderbuffer(C_RENDERBUFFER, s->app_rbo);
     GL.renderbufferStorage(C_RENDERBUFFER, C_DEPTH24_STENCIL8, s->w, s->h);
-    GL.genFramebuffers(1, &s->app_fbo);
+    if (!s->app_fbo) GL.genFramebuffers(1, &s->app_fbo);
     GL.bindFramebuffer(C_FRAMEBUFFER, s->app_fbo);
     GL.framebufferTexture2D(C_FRAMEBUFFER, C_COLOR_ATT0, C_TEXTURE_2D, s->app_tex, 0);
     GL.framebufferRenderbuffer(C_FRAMEBUFFER, C_DEPTH_STENCIL_ATT, C_RENDERBUFFER, s->app_rbo);
@@ -1458,13 +1517,15 @@ static int dmabuf_build(shim_surf* s) {
     }
 
     static const float quad[8] = { -1, -1, 1, -1, -1, 1, 1, 1 };
-    GL.genVertexArrays(1, &s->vao);
-    GL.bindVertexArray(s->vao);
-    GL.genBuffers(1, &s->vbo);
-    GL.bindBuffer(C_ARRAY_BUFFER, s->vbo);
-    GL.bufferData(C_ARRAY_BUFFER, sizeof quad, quad, C_STATIC_DRAW);
-    GL.enableVertexAttribArray(0);
-    GL.vertexAttribPointer(0, 2, C_FLOAT, 0, 0, NULL);
+    if (!s->vao) {
+        GL.genVertexArrays(1, &s->vao);
+        GL.bindVertexArray(s->vao);
+        GL.genBuffers(1, &s->vbo);
+        GL.bindBuffer(C_ARRAY_BUFFER, s->vbo);
+        GL.bufferData(C_ARRAY_BUFFER, sizeof quad, quad, C_STATIC_DRAW);
+        GL.enableVertexAttribArray(0);
+        GL.vertexAttribPointer(0, 2, C_FLOAT, 0, 0, NULL);
+    }
 
     const char* fe = getenv("SHIM_FORMAT");
     int try_fmt[2] = { fe ? atoi(fe) : 5, 1 };
@@ -1480,16 +1541,24 @@ static int dmabuf_build(shim_surf* s) {
     }
     if (!ok) return -1;
     s->swz = (s->fmt != 5);
+    s->slot_fmt = s->fmt;
 
-    for (int i = 1; i < s->nbuf; i++)
+    for (int i = 1; i < s->nbuf; i++) {
+        if (s->want_lazy) break;
         if (build_slot(s, i, s->fmt, 0, get_cb, create_img, img_target)) {
             DBG("[shim] dmabuf: building slot %d failed\n", i);
             return -1;
         }
+    }
 
     int argb = (s->depth == 32) && !getenv("SHIM_OPAQUE");
     DBG("[shim] blit: depth=%d fmt=%d alpha=%s\n", s->depth, s->fmt, argb ? "copy" : "1.0");
-    s->prog = build_blit_program(s->swz, argb);
+    if (!s->prog || s->prog_swz != s->swz || s->prog_argb != argb) {
+        if (s->prog) GL.deleteProgram(s->prog);
+        s->prog = build_blit_program(s->swz, argb);
+        s->prog_swz = s->swz;
+        s->prog_argb = argb;
+    }
     if (!s->prog) return -1;
     return 0;
 }
@@ -1510,7 +1579,11 @@ static int dmabuf_init(shim_surf* s, int ver) {
     if (s->w <= 0 || s->h <= 0) { DBG("[shim] dmabuf: invalid size %dx%d\n", s->w, s->h); return -1; }
     if (ahb_init()) return -1;
     if (gl_load()) return -1;
-    if (s->kind == KIND_WL ? swl_setup(s) : present_setup(s)) return -1;
+    if (s->kind == KIND_WL) {
+        /* On resize the surface, queue and dmabuf feedback are still valid;
+         * only the buffers changed size. Keep them and rebuild the slots. */
+        if (!s->wl && swl_setup(s)) return -1;
+    } else if (present_setup(s)) return -1;
 
     gl_saved st;
     gl_save(&st);
@@ -1536,12 +1609,22 @@ static int dmabuf_resize(shim_surf* s, int nw, int nh) {
     int ver = ctx_ver(s->ctx);
     int ow = s->w, oh = s->h;
     DBG("[shim] resize %dx%d -> %dx%d\n", ow, oh, nw, nh);
+    /* The app drew this frame into app_tex before calling swap. Preserve it:
+     * present it once at the new size while the next target is allocated. */
+    app_prev_free(s);
+    s->prev_tex = s->app_tex; s->prev_fbo = s->app_fbo; s->prev_rbo = s->app_rbo;
+    s->prev_img = s->app_img; s->prev_ab = s->app_ab;
+    s->use_prev = s->prev_tex != 0;
+    s->app_tex = s->app_fbo = s->app_rbo = 0;
+    s->app_img = s->app_ab = NULL;
     s->keep_attached = 1;
     dmabuf_teardown(s, 1);
     s->keep_attached = 0;
     s->pend_w = s->pend_h = 0;
     s->w = nw; s->h = nh;
-    if (dmabuf_init(s, ver) == 0) return 0;
+    s->want_lazy = 1;
+    if (dmabuf_init(s, ver) == 0) { s->want_lazy = 0; return 0; }
+    s->want_lazy = 0;
     DBG("[shim] resize failed, restoring old size\n");
     s->w = ow; s->h = oh;
     if (dmabuf_init(s, ver) == 0) return 0;
@@ -1601,14 +1684,6 @@ static void dmabuf_swap(shim_surf* s) {
     if (s->ev_active || s->kind == KIND_WL) {
         int pw = __atomic_load_n(&s->pend_w, __ATOMIC_RELAXED);
         int ph = __atomic_load_n(&s->pend_h, __ATOMIC_RELAXED);
-        if (s->kind == KIND_WL && s->wlwin) {
-            int ww = 0, hh = 0; void* wsurf = NULL;
-            /* libwayland-egl updates wl_egl_window in place; the private
-             * resize hook is not reliable, so read the real window size. */
-            if (!wl_wsi_window_info(s->wlwin, &ww, &hh, &wsurf) && ww > 0 && hh > 0) {
-                pw = ww; ph = hh;
-            }
-        }
         if (pw > 0 && ph > 0 && (pw != s->w || ph != s->h)) {
             if (dmabuf_resize(s, pw, ph) < 0) return;
             /* Keep going and present this frame into the new buffers. */
@@ -1642,6 +1717,11 @@ static void dmabuf_swap(shim_surf* s) {
       }
     long ta1 = now_us();
     dmabuf_slot_t* sl = &s->slots[k];
+    if (!sl->fbo && ensure_slot(s, k)) {
+        s->st_drop++;
+        if (stats) stats_report(s, now_us());
+        return;
+    }
 
     gl_saved st;
     gl_save(&st);
@@ -1651,7 +1731,8 @@ static void dmabuf_swap(shim_surf* s) {
     GL.colorMask(1, 1, 1, 1);
     GL.activeTexture(C_TEXTURE0);
     GL.bindSampler(0, 0);
-    GL.bindTexture(C_TEXTURE_2D, s->app_tex);
+    GL.bindTexture(C_TEXTURE_2D,
+                   (s->use_prev && s->prev_tex) ? s->prev_tex : s->app_tex);
     GL.useProgram(s->prog);
     GL.bindVertexArray(s->vao);
     GL.drawArrays(C_TRI_STRIP, 0, 4);
@@ -1668,6 +1749,8 @@ static void dmabuf_swap(shim_surf* s) {
             if (opaque) px[3] = 255;
         }
     }
+
+    app_prev_free(s);
 
     void* sync = NULL;
     int ffd = -1;

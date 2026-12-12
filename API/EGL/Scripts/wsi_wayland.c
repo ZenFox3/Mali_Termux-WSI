@@ -42,7 +42,8 @@
 
 void wl_wsi_set_dead(struct wl_wsi* w);
 struct fmt_ent { uint32_t fourcc; int linear, implicit; int nmods; uint64_t mods[4]; };
-struct buf_ud  { struct wl_wsi* w; int idx; int state; /* 0 pending, 1 ok, 2 failed */ };
+struct buf_ud  { struct wl_wsi* w; int idx; int state; /* 0 pending, 1 ok, 2 failed */
+                 int retired; struct wl_buffer* buf; struct buf_ud* next; };
 
 struct wl_wsi {
     struct wl_display* dpy;
@@ -62,7 +63,8 @@ struct wl_wsi {
     struct fmt_ent fmts[MAXF];
     int nf;
     struct wl_buffer* buf[MAXB];
-    struct buf_ud ud[MAXB];
+    struct buf_ud* cur[MAXB];        /* user data of the buffer currently in the slot */
+    struct buf_ud* retired;          /* buffers the compositor still owns (resize) */
     int released[MAXB];              /* 1 = compositor no longer owns the slot */
     struct wl_callback* frame;
     int frame_pending;
@@ -73,6 +75,8 @@ struct wl_wsi {
     pthread_t th;
     wl_wsi_release_fn rel;
     void* user;
+    wl_wsi_retire_fn slot_drop;      /* resize: slot buffer kept or freed */
+    wl_wsi_retire_fn slot_free;      /* retired slot buffer finally released */
 };
 
 /* ---------------- display / wl_egl_window ---------------- */
@@ -174,6 +178,23 @@ static const struct wl_registry_listener reg_l = { reg_global, reg_remove };
 static void buf_release(void* data, struct wl_buffer* b) {
     (void)b;
     struct buf_ud* u = data;
+    if (u->retired) {
+        /* Resize retired this buffer: the compositor is done with the old
+         * size, so the proxy and its bookkeeping can go now. Do not touch the
+         * slot, it already holds the new-size buffer. */
+        struct wl_wsi* w = u->w;
+        struct buf_ud** pp = &w->retired;
+        pthread_mutex_lock(&w->mu);
+        while (*pp && *pp != u) pp = &(*pp)->next;
+        if (*pp) *pp = u->next;
+        pthread_mutex_unlock(&w->mu);
+        wl_buffer_destroy(b);
+        int slot = u->idx;
+        wl_wsi_retire_fn cb = w->slot_free;
+        free(u);
+        if (cb) cb(w->user, slot, 0);
+        return;
+    }
     __atomic_store_n(&u->w->released[u->idx], 1, __ATOMIC_RELEASE);
     if (u->w->rel) u->w->rel(u->w->user, u->idx);
 }
@@ -183,6 +204,7 @@ static void params_created(void* data, struct zwp_linux_buffer_params_v1* p, str
     (void)p;
     struct buf_ud* u = data;
     u->w->buf[u->idx] = b;
+    u->buf = b;
     wl_buffer_add_listener(b, &buf_l, u);
     u->state = 1;
 }
@@ -242,6 +264,27 @@ int wl_wsi_format_ok(struct wl_wsi* w, uint32_t fourcc) {
     return 0;
 }
 
+/* Detach the current slot buffer. If the compositor still owns it, keep the
+ * proxy and its user data on the retired list until wl_buffer.release; the
+ * dmabuf/EGLImage backing can be freed immediately because the compositor got
+ * its own fd when the buffer was created. Caller holds w->mu. */
+static int buf_retire_locked(struct wl_wsi* w, int slot) {
+    struct wl_buffer* b = w->buf[slot];
+    struct buf_ud* u = w->cur[slot];
+    w->buf[slot] = NULL;
+    w->cur[slot] = NULL;
+    if (!u) { if (b) wl_buffer_destroy(b); return 0; }
+    if (!b || __atomic_load_n(&w->released[slot], __ATOMIC_ACQUIRE)) {
+        if (b) wl_buffer_destroy(b);
+        free(u);
+        return 0;
+    }
+    u->retired = 1;
+    u->next = w->retired;
+    w->retired = u;
+    return 1;
+}
+
 int wl_wsi_add_buffer(struct wl_wsi* w, int slot, int dfd, int width, int height,
                       uint32_t stride, uint32_t fourcc) {
     if (slot < 0 || slot >= MAXB || !w->dmabuf) { if (dfd >= 0) close(dfd); return -1; }
@@ -249,23 +292,35 @@ int wl_wsi_add_buffer(struct wl_wsi* w, int slot, int dfd, int width, int height
     for (int i = 0; i < w->nf; i++) if (w->fmts[i].fourcc == fourcc) e = &w->fmts[i];
     uint64_t mod = (e && e->linear) ? MOD_LINEAR : MOD_INVALID;
 
-    if (w->buf[slot]) { wl_buffer_destroy(w->buf[slot]); w->buf[slot] = NULL; }
-    w->ud[slot].w = w; w->ud[slot].idx = slot; w->ud[slot].state = 0;
+    struct buf_ud* u = calloc(1, sizeof *u);
+    if (!u) { if (dfd >= 0) close(dfd); return -1; }
+    u->w = w; u->idx = slot; u->state = 0;
+    pthread_mutex_lock(&w->mu);
+    buf_retire_locked(w, slot);
+    w->cur[slot] = u;
     __atomic_store_n(&w->released[slot], 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&w->mu);
     WDBG("[shim-wl] buffer slot=%d %dx%d fourcc=0x%x stride=%u mod=0x%llx\n",
          slot, width, height, fourcc, stride, (unsigned long long)mod);
 
     struct zwp_linux_buffer_params_v1* p = zwp_linux_dmabuf_v1_create_params(w->dmabuf);
     zwp_linux_buffer_params_v1_add(p, dfd, 0, 0, stride,
                                    (uint32_t)(mod >> 32), (uint32_t)(mod & 0xffffffffu));
-    zwp_linux_buffer_params_v1_add_listener(p, &params_l, &w->ud[slot]);
+    zwp_linux_buffer_params_v1_add_listener(p, &params_l, u);
     zwp_linux_buffer_params_v1_create(p, width, height, fourcc, 0);
     close(dfd);                                  /* libwayland already queued a dup */
 
     int rt = wl_display_roundtrip_queue(w->dpy, w->q);   /* created/failed arrive before this */
     zwp_linux_buffer_params_v1_destroy(p);
-    if (rt < 0 || w->ud[slot].state != 1 || !w->buf[slot]) {
+    if (rt < 0 || u->state != 1 || !w->buf[slot]) {
         WDBG("[shim-wl] dmabuf buffer rejected (slot %d, mod 0x%llx)\n", slot, (unsigned long long)mod);
+        pthread_mutex_lock(&w->mu);
+        if (w->cur[slot] == u) {
+            w->cur[slot] = NULL;
+            if (w->buf[slot]) { wl_buffer_destroy(w->buf[slot]); w->buf[slot] = NULL; }
+            free(u);
+        }
+        pthread_mutex_unlock(&w->mu);
         return -1;
     }
     return 0;
@@ -307,10 +362,21 @@ int wl_wsi_shm_setup(struct wl_wsi* w, int n, int width, int height,
             close(fd);
             return -1;
         }
+        struct buf_ud* u = calloc(1, sizeof *u);
+        if (!u) {
+            wl_buffer_destroy(b);
+            for (int k = 0; k < i; k++) { wl_buffer_destroy(w->buf[k]); free(w->cur[k]); w->buf[k] = NULL; w->cur[k] = NULL; }
+            wl_shm_pool_destroy(pool);
+            munmap(map, total);
+            close(fd);
+            return -1;
+        }
+        u->w = w; u->idx = i; u->state = 1;
         w->buf[i] = b;
-        w->ud[i].w = w; w->ud[i].idx = i; w->ud[i].state = 1;
+        w->cur[i] = u;
+        u->buf = b;
         __atomic_store_n(&w->released[i], 1, __ATOMIC_RELEASE);
-        wl_buffer_add_listener(b, &buf_l, &w->ud[i]);
+        wl_buffer_add_listener(b, &buf_l, u);
         maps[i] = (uint8_t*)map + row * (size_t)height * (size_t)i;
     }
     wl_shm_pool_destroy(pool);
@@ -327,12 +393,39 @@ int wl_wsi_shm_setup(struct wl_wsi* w, int n, int width, int height,
     return 0;
 }
 
+void wl_wsi_set_slot_hooks(wl_wsi* w, wl_wsi_retire_fn drop, wl_wsi_retire_fn free_cb) {
+    if (!w) return;
+    pthread_mutex_lock(&w->mu);
+    w->slot_drop = drop;
+    w->slot_free = free_cb;
+    pthread_mutex_unlock(&w->mu);
+}
+
 void wl_wsi_free_buffer(struct wl_wsi* w, int slot) {
     if (!w || slot < 0 || slot >= MAXB) return;
-    struct wl_buffer* b = w->buf[slot];
-    w->buf[slot] = NULL;
-    __atomic_store_n(&w->released[slot], 1, __ATOMIC_RELEASE);
-    if (b) wl_buffer_destroy(b);
+    pthread_mutex_lock(&w->mu);
+    buf_retire_locked(w, slot);
+    pthread_mutex_unlock(&w->mu);
+}
+
+/* Resize: drop every slot buffer, but keep the surface, queue and display so
+ * the new size can be built and presented on the same connection. Buffers the
+ * compositor still owns are freed from their release callback. */
+void wl_wsi_drop_buffers(struct wl_wsi* w) {
+    if (!w) return;
+    pthread_mutex_lock(&w->mu);
+    for (int i = 0; i < MAXB; i++) {
+        int kept = buf_retire_locked(w, i);
+        if (w->slot_drop) w->slot_drop(w->user, i, kept);
+    }
+    if (w->shm_map) {
+        munmap(w->shm_map, w->shm_size);
+        w->shm_map = NULL;
+        w->shm_size = 0;
+        w->shm_stride = 0;
+        w->shm_n = 0;
+    }
+    pthread_mutex_unlock(&w->mu);
 }
 
 /* ---------------- present ---------------- */
@@ -569,23 +662,37 @@ void wl_wsi_detach(struct wl_wsi* w) {
     pthread_mutex_unlock(&w->mu);
 }
 
+/* Stops only the event thread, leaving the connection usable. Used when a
+ * present worker exits for a resize and the wl_wsi is kept alive. */
+void wl_wsi_stop_thread(struct wl_wsi* w) {
+    if (!w || !w->th_started) return;
+    char c = 1; (void)!write(w->wake[1], &c, 1);
+    pthread_join(w->th, NULL);
+    w->th_started = 0;
+}
+
 void wl_wsi_stop(struct wl_wsi* w) {
     if (!w) return;
     pthread_mutex_lock(&w->mu);
     __atomic_store_n(&w->stop, 1, __ATOMIC_RELEASE);
     pthread_cond_broadcast(&w->cv);
     pthread_mutex_unlock(&w->mu);
-    if (w->th_started) {
-        char c = 1; (void)!write(w->wake[1], &c, 1);
-        pthread_join(w->th, NULL);
-        w->th_started = 0;
-    }
+    wl_wsi_stop_thread(w);
 }
 
 /* ---------------- create / destroy ---------------- */
 
 static void wsi_free(struct wl_wsi* w) {
-    for (int i = 0; i < MAXB; i++) if (w->buf[i]) wl_buffer_destroy(w->buf[i]);
+    for (int i = 0; i < MAXB; i++) {
+        if (w->buf[i]) wl_buffer_destroy(w->buf[i]);
+        free(w->cur[i]);
+    }
+    while (w->retired) {
+        struct buf_ud* u = w->retired;
+        w->retired = u->next;
+        if (u->buf) wl_buffer_destroy(u->buf);
+        free(u);
+    }
     if (w->frame) wl_callback_destroy(w->frame);
     if (w->shm_map) munmap(w->shm_map, w->shm_size);
     if (w->feedback) zwp_linux_dmabuf_feedback_v1_destroy(w->feedback);
