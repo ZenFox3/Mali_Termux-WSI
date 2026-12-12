@@ -222,9 +222,8 @@ GLC void glTexSubImage2D(unsigned t, int l, int xo, int yo, int w, int h, unsign
         RP(glTexSubImage2D, F_teximg)(t1d(t), l, xo, yo, w, h, f, ty, p);
     if (t == 0x0DE1) ad_dump(0x0DE1, l, xo, yo, 0, w, h, f);
 }
-/* GL 4.3 invalidate hints. ES has no direct equivalent; these are hints, so a
- * no-op is legal. Framebuffer invalidation is forwarded when the driver exposes
- * the ES 3 entry point. */
+/* GL 4.3 texture/buffer invalidate hints. ES has no equivalent; they are
+ * hints, so a no-op is legal. */
 GLC void glInvalidateTexImage(unsigned texture, int level) {
     (void)texture; (void)level;
 }
@@ -235,16 +234,4 @@ GLC void glInvalidateTexSubImage(unsigned texture, int level, int x, int y, int 
 GLC void glInvalidateBufferData(unsigned buffer) { (void)buffer; }
 GLC void glInvalidateBufferSubData(unsigned buffer, long offset, long length) {
     (void)buffer; (void)offset; (void)length;
-}
-GLC void glInvalidateFramebuffer(unsigned target, int n, const unsigned* a) {
-    static void (*real)(unsigned, int, const unsigned*);
-    if (!real) real = (void (*)(unsigned, int, const unsigned*))eglGetProcAddress("glInvalidateFramebuffer");
-    if (real) real(target, n, a);
-}
-GLC void glInvalidateSubFramebuffer(unsigned target, int n, const unsigned* a,
-                                    int x, int y, int w, int h) {
-    static void (*real)(unsigned, int, const unsigned*, int, int, int, int);
-    if (!real) real = (void (*)(unsigned, int, const unsigned*, int, int, int, int))
-        eglGetProcAddress("glInvalidateSubFramebuffer");
-    if (real) real(target, n, a, x, y, w, h);
 }
