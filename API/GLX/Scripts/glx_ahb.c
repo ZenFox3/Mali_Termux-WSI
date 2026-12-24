@@ -17,9 +17,20 @@
 #include <string.h>
 #include <unistd.h>
 
+/* diagnostics: set GLX_DEBUG to anything but 0; errors are always printed */
+static int debug;
+__attribute__((constructor)) static void read_debug_env(void) {
+    const char *v = getenv("GLX_DEBUG");
+    debug = v && *v && strcmp(v, "0");
+}
+#define DBG(...) do { if (debug) fprintf(stderr, __VA_ARGS__); } while (0)
+
+/* glGetError runs even without debug, so both modes behave the same */
 #define CHK(step) do { GLenum e_ = glGetError(); \
-    GLint f_ = -1; glGetIntegerv(GL_FRAMEBUFFER_BINDING, &f_); \
-    fprintf(stderr, "[glx] %s: err=0x%x fbo=%d\n", step, e_, f_); } while (0)
+    if (debug) { GLint f_ = -1; \
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &f_); \
+        fprintf(stderr, "[glx] %s: err=0x%x fbo=%d\n", step, e_, f_); \
+    } } while (0)
 
 typedef XID GLXDrawable;
 
@@ -58,7 +69,7 @@ static int init_egl(void) {
         a[3] = EGL_OPENGL_BIT;               /* RENDERABLE_TYPE value */
         has_gl = eglChooseConfig(d, a, &cfg_gl, 1, &n) && n > 0;
     }
-    fprintf(stderr, "[glx] EGL desktop GL: %s\n", has_gl ? "yes" : "no");
+    DBG("[glx] EGL desktop GL: %s\n", has_gl ? "yes" : "no");
     /* take glBindFramebuffer from the same library as the other GL calls */
     Dl_info info;
     if (!dladdr((void *)glGenFramebuffers, &info)) return 0;
@@ -67,7 +78,7 @@ static int init_egl(void) {
     real_bind = (void (*)(GLenum, GLuint))dlsym(gl, "glBindFramebuffer");
     Dl_info bi = {0};
     if (real_bind) dladdr((void *)real_bind, &bi);
-    fprintf(stderr, "[glx] GL: %s, bind: %s\n", info.dli_fname,
+    DBG("[glx] GL: %s, bind: %s\n", info.dli_fname,
             bi.dli_fname ? bi.dli_fname : "not found");
     dpy_egl = d;
     return real_bind != NULL;
@@ -277,7 +288,7 @@ Bool glXMakeCurrent(Display *x, GLXDrawable draw, GLXContext c) {
     eglBindAPI(c->api);         /* the bound API is per thread */
     if (!eglMakeCurrent(dpy_egl, c->dummy, c->dummy, c->egl))
         return fail("eglMakeCurrent");
-    fprintf(stderr, "[glx] drawable %ux%u depth %u\n", w, h, depth);
+    DBG("[glx] drawable %ux%u depth %u\n", w, h, depth);
 
     if (c->draw != draw || c->w != (int)w || c->h != (int)h ||
         c->xdepth != (int)depth) {
@@ -360,7 +371,7 @@ static void wait_gpu(void) {
     int ok = fd >= 0 && p_sync_wait(fd, 1000) == 0;
     if (fd >= 0) close(fd);
     if (!ok) glFinish();
-    fprintf(stderr, "[glx] wait: %s\n", ok ? "fence" : "glFinish");
+    DBG("[glx] wait: %s\n", ok ? "fence" : "glFinish");
 }
 
 /* copies the back buffer into the AHB (Y flipped); no X present yet */
