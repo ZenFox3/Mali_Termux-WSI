@@ -12,6 +12,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <dlfcn.h>
+#include <link.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -39,6 +40,8 @@ typedef struct glx_ctx {
     EGLSurface dummy;                 /* 1x1 pbuffer */
     GLXDrawable draw;
     EGLenum api;                      /* GL or GLES */
+    int es1;                          /* ES 1.x: OES FBOs, no blit */
+    int fixed;                        /* legacy GL app: libGL over ES 1.1 */
     int w, h;
     int xdepth;                       /* 16, 24 or 32 */
     int cfg_id;
@@ -50,10 +53,40 @@ typedef struct glx_ctx {
 } *GLXContext;
 
 static EGLDisplay dpy_egl;
-static EGLConfig cfg_es, cfg_gl;
-static int has_gl;
+static EGLConfig cfg_es, cfg_es1, cfg_gl;
+static int has_gl, has_es1;
 static __thread GLXContext current;
 static void (*real_bind)(GLenum, GLuint);
+
+/* FBO entry points: core for ES 3 / GL, *OES for ES 1 (same enum values) */
+static struct fbo_fn {
+    void (*gen_fb)(GLsizei, GLuint *);
+    void (*del_fb)(GLsizei, const GLuint *);
+    void (*bind_fb)(GLenum, GLuint);
+    void (*fb_rb)(GLenum, GLenum, GLenum, GLuint);
+    GLenum (*status)(GLenum);
+    void (*gen_rb)(GLsizei, GLuint *);
+    void (*del_rb)(GLsizei, const GLuint *);
+    void (*bind_rb)(GLenum, GLuint);
+    void (*storage)(GLenum, GLenum, GLsizei, GLsizei);
+} fn3, fn1;
+#define FN(c) ((c)->es1 ? &fn1 : &fn3)
+
+static int load_es1(void) {
+#define OES(field, name) \
+    if (!(fn1.field = (void *)eglGetProcAddress(name))) return 0
+    OES(gen_fb, "glGenFramebuffersOES");
+    OES(del_fb, "glDeleteFramebuffersOES");
+    OES(bind_fb, "glBindFramebufferOES");
+    OES(fb_rb, "glFramebufferRenderbufferOES");
+    OES(status, "glCheckFramebufferStatusOES");
+    OES(gen_rb, "glGenRenderbuffersOES");
+    OES(del_rb, "glDeleteRenderbuffersOES");
+    OES(bind_rb, "glBindRenderbufferOES");
+    OES(storage, "glRenderbufferStorageOES");
+#undef OES
+    return 1;
+}
 
 static int init_egl(void) {
     if (dpy_egl) return 1;
@@ -65,6 +98,9 @@ static int init_egl(void) {
         EGL_ALPHA_SIZE, 8, EGL_NONE };
     EGLint n = 0;
     if (!eglChooseConfig(d, a, &cfg_es, 1, &n) || n < 1) return 0;
+    a[3] = EGL_OPENGL_ES_BIT;                /* ES 1.x, optional */
+    has_es1 = eglChooseConfig(d, a, &cfg_es1, 1, &n) && n > 0 && load_es1();
+    DBG("[glx] EGL ES1: %s\n", has_es1 ? "yes" : "no");
     if (eglBindAPI(EGL_OPENGL_API)) {        /* desktop GL, optional */
         a[3] = EGL_OPENGL_BIT;               /* RENDERABLE_TYPE value */
         has_gl = eglChooseConfig(d, a, &cfg_gl, 1, &n) && n > 0;
@@ -80,18 +116,98 @@ static int init_egl(void) {
     if (real_bind) dladdr((void *)real_bind, &bi);
     DBG("[glx] GL: %s, bind: %s\n", info.dli_fname,
             bi.dli_fname ? bi.dli_fname : "not found");
+    fn3 = (struct fbo_fn){ glGenFramebuffers, glDeleteFramebuffers,
+        real_bind, glFramebufferRenderbuffer, glCheckFramebufferStatus,
+        glGenRenderbuffers, glDeleteRenderbuffers, glBindRenderbuffer,
+        glRenderbufferStorage };
     dpy_egl = d;
     return real_bind != NULL;
 }
 
+/* ---- old apps: detect glBegin/glEnd, use an external libGL on ES 1.1 ---- */
+static void *libgl;
+static int asked_begin, made_context;
+
+/* does this loaded object import both glBegin and glEnd? */
+static int scan_obj(struct dl_phdr_info *o, size_t size, void *arg) {
+    (void)size; (void)arg;
+    const ElfW(Dyn) *d = NULL;
+    for (int i = 0; i < o->dlpi_phnum; i++)
+        if (o->dlpi_phdr[i].p_type == PT_DYNAMIC)
+            d = (const ElfW(Dyn) *)(o->dlpi_addr + o->dlpi_phdr[i].p_vaddr);
+    if (!d) return 0;
+    ElfW(Addr) sym = 0, str = 0, tab[3] = {0};   /* JMPREL, REL, RELA */
+    size_t len[3] = {0};
+    int plt_rela = 0;
+    for (; d->d_tag != DT_NULL; d++) {
+        ElfW(Addr) v = d->d_un.d_ptr;
+        /* bionic keeps offsets here, glibc stores absolute addresses */
+        ElfW(Addr) at = v < o->dlpi_addr ? v + o->dlpi_addr : v;
+        switch (d->d_tag) {
+        case DT_SYMTAB: sym = at; break;
+        case DT_STRTAB: str = at; break;
+        case DT_JMPREL: tab[0] = at; break;
+        case DT_REL:    tab[1] = at; break;
+        case DT_RELA:   tab[2] = at; break;
+        case DT_PLTRELSZ: len[0] = v; break;
+        case DT_RELSZ:    len[1] = v; break;
+        case DT_RELASZ:   len[2] = v; break;
+        case DT_PLTREL:   plt_rela = v == DT_RELA; break;
+        }
+    }
+    if (!sym || !str) return 0;
+    int found = 0;
+    for (int t = 0; t < 3; t++) {
+        size_t step = t == 2 || (t == 0 && plt_rela)
+            ? sizeof(ElfW(Rela)) : sizeof(ElfW(Rel));
+        for (size_t off = 0; tab[t] && off < len[t]; off += step) {
+            const ElfW(Rel) *r = (const ElfW(Rel) *)(tab[t] + off);
+            size_t n = sizeof(void *) == 8 ? ELF64_R_SYM(r->r_info)
+                                           : ELF32_R_SYM(r->r_info);
+            const ElfW(Sym) *e = (const ElfW(Sym) *)sym + n;
+            if (!n || e->st_shndx != SHN_UNDEF) continue;
+            const char *name = (const char *)str + e->st_name;
+            if (!strcmp(name, "glBegin")) found |= 1;
+            if (!strcmp(name, "glEnd")) found |= 2;
+        }
+    }
+    return found == 3;
+}
+
+static int load_libgl(void) {
+    if (libgl) return 1;
+    const char *path = getenv("GLX_LIBGL");
+    void *h = dlopen(path ? path : "libGL.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!h && !path) h = dlopen("libGL.so", RTLD_NOW | RTLD_LOCAL);
+    if (h && dlsym(h, "glBegin") && dlsym(h, "glEnd")) {
+        libgl = h;
+        return 1;
+    }
+    fprintf(stderr, "[glx] fixed function: no libGL with glBegin/glEnd\n");
+    if (h) dlclose(h);
+    return 0;
+}
+
+/* GLX_FIXED=1 forces, GLX_FIXED=0 disables, otherwise detect */
+static int want_fixed(void) {
+    const char *f = getenv("GLX_FIXED");
+    if (!has_es1 || (f && !strcmp(f, "0"))) return 0;
+    /* real desktop GL from EGL wins, unless forced */
+    if (has_gl && !(f && !strcmp(f, "1"))) return 0;
+    if (!(f && !strcmp(f, "1")) && !asked_begin &&
+        !dl_iterate_phdr(scan_obj, NULL)) return 0;
+    return load_libgl();
+}
+
 static GLXContext new_context(EGLenum api, const EGLint *ca,
-                              GLXContext share) {
+                              GLXContext share, int es1) {
     const EGLint pa[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
-    EGLConfig cfg = api == EGL_OPENGL_API ? cfg_gl : cfg_es;
+    EGLConfig cfg = api == EGL_OPENGL_API ? cfg_gl : es1 ? cfg_es1 : cfg_es;
     if (!eglBindAPI(api)) return NULL;
     GLXContext c = calloc(1, sizeof *c);
     if (!c) return NULL;
     c->api = api;
+    c->es1 = es1;
     c->egl = eglCreateContext(dpy_egl, cfg,
                               share ? share->egl : EGL_NO_CONTEXT, ca);
     c->dummy = eglCreatePbufferSurface(dpy_egl, cfg, pa);
@@ -102,6 +218,22 @@ static GLXContext new_context(EGLenum api, const EGLint *ca,
         free(c);
         return NULL;
     }
+    made_context = 1;
+    return c;
+}
+
+static GLXContext new_fixed(GLXContext share) {
+    const EGLint ca[] = { EGL_CONTEXT_CLIENT_VERSION, 1, EGL_NONE };
+    GLXContext c = new_context(EGL_OPENGL_ES_API, ca, share, 1);
+    if (c) c->fixed = 1;
+    DBG("[glx] fixed function context (ES 1.1 + libGL)\n");
+    const char *const names[] = { "glBegin", "glGetString" };
+    for (int i = 0; debug && i < 2; i++) {    /* who gets the app's calls? */
+        Dl_info in = {0};
+        void *sym = dlsym(RTLD_DEFAULT, names[i]);
+        DBG("[glx] %s -> %s\n", names[i],
+            sym && dladdr(sym, &in) ? in.dli_fname : "not global");
+    }
     return c;
 }
 
@@ -110,12 +242,13 @@ GLXContext glXCreateContext(Display *x, XVisualInfo *vis,
                             GLXContext share, Bool direct) {
     (void)x; (void)vis; (void)direct;
     if (!init_egl()) return NULL;
+    if (want_fixed()) return new_fixed(share);
     const EGLint es[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
-    if (!has_gl) return new_context(EGL_OPENGL_ES_API, es, share);
+    if (!has_gl) return new_context(EGL_OPENGL_ES_API, es, share, 0);
     const EGLint compat[] = { 0x30FD, 2, EGL_NONE };  /* profile: compat */
     const EGLint none[] = { EGL_NONE };
-    GLXContext c = new_context(EGL_OPENGL_API, compat, share);
-    return c ? c : new_context(EGL_OPENGL_API, none, share);
+    GLXContext c = new_context(EGL_OPENGL_API, compat, share, 0);
+    return c ? c : new_context(EGL_OPENGL_API, none, share, 0);
 }
 
 GLXContext glXCreateContextAttribsARB(Display *x, void *fbconfig,
@@ -130,10 +263,13 @@ GLXContext glXCreateContextAttribsARB(Display *x, void *fbconfig,
         else if (att[0] == 0x9126) mask = att[1];     /* PROFILE_MASK */
     }
     int es = (mask & 4) != 0;                         /* ES profile bit */
+    if (!es && major == 1 && minor <= 5 && want_fixed())
+        return new_fixed(share);
     if (es) {
-        if (major < 2) return NULL;                   /* we need ES 3 */
         if (mask != 4) return NULL;                   /* exactly one bit */
-        if (major < 3) { major = 3; minor = 0; }
+        if (major == 1 && (!has_es1 || minor > 1)) return NULL;
+        if (major < 1) return NULL;
+        if (major == 2) { major = 3; minor = 0; }     /* ES 2 runs on 3 */
     } else if (!has_gl) {
         return NULL;
     }
@@ -147,7 +283,8 @@ GLXContext glXCreateContextAttribsARB(Display *x, void *fbconfig,
         ca[i++] = 0x30FD; ca[i++] = mask;             /* core / compat */
     }
     ca[i] = EGL_NONE;
-    return new_context(es ? EGL_OPENGL_ES_API : EGL_OPENGL_API, ca, share);
+    return new_context(es ? EGL_OPENGL_ES_API : EGL_OPENGL_API, ca, share,
+                       es && major == 1);
 }
 
 static int fail(const char *what) {
@@ -170,11 +307,12 @@ static void release_image(GLXContext c) {
 
 /* c must be current in EGL */
 static void free_buffers(GLXContext c) {
-    glDeleteFramebuffers(1, &c->fbo);
-    glDeleteFramebuffers(1, &c->out_fbo);
-    glDeleteRenderbuffers(1, &c->color);
-    glDeleteRenderbuffers(1, &c->depth);
-    glDeleteRenderbuffers(1, &c->out_rb);
+    const struct fbo_fn *f = FN(c);
+    f->del_fb(1, &c->fbo);
+    f->del_fb(1, &c->out_fbo);
+    f->del_rb(1, &c->color);
+    f->del_rb(1, &c->depth);
+    f->del_rb(1, &c->out_rb);
     /* forget the names: GL may reuse them for the app's objects */
     c->fbo = c->out_fbo = c->color = c->depth = c->out_rb = 0;
     release_image(c);
@@ -219,39 +357,46 @@ static int alloc_buffers(GLXContext c, int w, int h, int xdepth) {
                     (EGLClientBuffer)to_anwb(c->ahb), NULL);
     if (!c->img) return fail("eglCreateImageKHR");
 
-    glGenRenderbuffers(1, &c->out_rb);
-    glBindRenderbuffer(GL_RENDERBUFFER, c->out_rb);
+    const struct fbo_fn *f = FN(c);
+    f->gen_rb(1, &c->out_rb);
+    f->bind_rb(GL_RENDERBUFFER, c->out_rb);
     CHK("before import");
     target(GL_RENDERBUFFER, c->img);
     CHK("EGLImage import");
-    glGenFramebuffers(1, &c->out_fbo);
-    real_bind(GL_FRAMEBUFFER, c->out_fbo);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                              GL_RENDERBUFFER, c->out_rb);
-    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
-        return fail("AHB fbo incomplete");
 
-    CHK("AHB fbo");
-    GLint bound = 0;
-    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &bound);
-    if ((GLuint)bound != c->out_fbo) return fail("bind had no effect");
-    glGenRenderbuffers(1, &c->color);
-    glBindRenderbuffer(GL_RENDERBUFFER, c->color);
-    glRenderbufferStorage(GL_RENDERBUFFER,
-        xdepth == 16 ? GL_RGB565 : xdepth == 24 ? GL_RGB8 : GL_RGBA8, w, h);
-    glGenRenderbuffers(1, &c->depth);
-    glBindRenderbuffer(GL_RENDERBUFFER, c->depth);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
-    glGenFramebuffers(1, &c->fbo);
-    real_bind(GL_FRAMEBUFFER, c->fbo);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                              GL_RENDERBUFFER, c->color);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
-                              GL_RENDERBUFFER, c->depth);
-    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    /* ES 1 has no blit: the app renders straight into the AHB, bottom-up */
+    GLuint color_rb = c->out_rb;
+    if (!c->es1) {
+        f->gen_fb(1, &c->out_fbo);
+        f->bind_fb(GL_FRAMEBUFFER, c->out_fbo);
+        f->fb_rb(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                 GL_RENDERBUFFER, c->out_rb);
+        if (f->status(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+            return fail("AHB fbo incomplete");
+        CHK("AHB fbo");
+        GLint bound = 0;
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &bound);
+        if ((GLuint)bound != c->out_fbo) return fail("bind had no effect");
+        f->gen_rb(1, &c->color);
+        f->bind_rb(GL_RENDERBUFFER, c->color);
+        f->storage(GL_RENDERBUFFER, xdepth == 16 ? GL_RGB565 :
+                   xdepth == 24 ? GL_RGB8 : GL_RGBA8, w, h);
+        color_rb = c->color;
+    }
+    f->gen_rb(1, &c->depth);
+    f->bind_rb(GL_RENDERBUFFER, c->depth);
+    f->storage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
+    f->gen_fb(1, &c->fbo);
+    f->bind_fb(GL_FRAMEBUFFER, c->fbo);
+    f->fb_rb(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color_rb);
+    f->fb_rb(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, c->depth);
+    f->fb_rb(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, c->depth);
+    f->bind_rb(GL_RENDERBUFFER, 0);
     CHK("draw fbo");
     c->w = w; c->h = h;
-    return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    if (f->status(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        return fail("draw fbo incomplete");
+    return 1;
 }
 
 static __thread Display *current_dpy;
@@ -271,6 +416,7 @@ Bool glXMakeCurrent(Display *x, GLXDrawable draw, GLXContext c) {
             eglMakeCurrent(dpy_egl, EGL_NO_SURFACE, EGL_NO_SURFACE,
                            EGL_NO_CONTEXT);
         current = NULL;
+        current_dpy = NULL;
         return True;
     }
     if (!draw) {                /* XGetGeometry(0) would raise BadDrawable */
@@ -297,12 +443,12 @@ Bool glXMakeCurrent(Display *x, GLXDrawable draw, GLXContext c) {
         if (!alloc_buffers(c, w, h, depth)) {
             free_buffers(c);
             /* keep the previous context, unless its buffers are now gone */
-            if (current == c) current = NULL;
+            if (current == c) { current = NULL; current_dpy = NULL; }
             rebind(current);
             return False;
         }
         c->draw = draw;
-        real_bind(GL_FRAMEBUFFER, c->fbo);
+        FN(c)->bind_fb(GL_FRAMEBUFFER, c->fbo);
         if (first) { glViewport(0, 0, w, h); glScissor(0, 0, w, h); }
     }
     current = c;
@@ -314,6 +460,11 @@ Bool glXMakeCurrent(Display *x, GLXDrawable draw, GLXContext c) {
 void glBindFramebuffer(GLenum target, GLuint fb) {
     if (!real_bind) return;
     real_bind(target, (fb == 0 && current) ? current->fbo : fb);
+}
+
+void glBindFramebufferOES(GLenum target, GLuint fb) {
+    if (!fn1.bind_fb) return;
+    fn1.bind_fb(target, (fb == 0 && current) ? current->fbo : fb);
 }
 
 /* GLX strings: 1 = GLX_VENDOR, 2 = GLX_VERSION, 3 = GLX_EXTENSIONS */
@@ -378,7 +529,14 @@ static void wait_gpu(void) {
 void glXSwapBuffers(Display *x, GLXDrawable draw) {
     (void)x;
     GLXContext c = current;
-    if (!c || c->draw != draw) return;
+    if (!c || c->draw != draw) {
+        static int told;                      /* once, not every frame */
+        if (!told++)
+            DBG("[glx] SwapBuffers ignored: drawable 0x%lx, current 0x%lx\n",
+                (unsigned long)draw, (unsigned long)(c ? c->draw : 0));
+        return;
+    }
+    if (c->es1) { wait_gpu(); return; }   /* already rendered into the AHB */
     GLint rd = 0, dr = 0;
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rd);
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dr);
@@ -394,7 +552,7 @@ void glXSwapBuffers(Display *x, GLXDrawable draw) {
     wait_gpu();
 }
 
-/* debug only: read one pixel from the AHB with the CPU (row 0 = top) */
+/* debug only: read one pixel from the AHB with the CPU (py 0 = top) */
 int glxAhbReadPixel(int px, int py, unsigned char out[4]) {
     GLXContext c = current;
     if (!c || !c->ahb || px < 0 || py < 0 || px >= c->w || py >= c->h)
@@ -402,8 +560,9 @@ int glxAhbReadPixel(int px, int py, unsigned char out[4]) {
     void *p = NULL;
     if (AHardwareBuffer_lock(c->ahb, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
                              -1, NULL, &p)) return 0;
+    int row = c->es1 ? c->h - 1 - py : py;    /* ES 1 AHB is bottom-up */
     const unsigned char *s = (unsigned char *)p +
-        (size_t)py * c->stride_bytes + px * (c->xdepth == 16 ? 2 : 4);
+        (size_t)row * c->stride_bytes + px * (c->xdepth == 16 ? 2 : 4);
     if (c->xdepth == 16) {
         unsigned v = s[0] | s[1] << 8;
         out[0] = (v >> 11) * 255 / 31;
@@ -543,6 +702,7 @@ int glXGetConfig(Display *x, XVisualInfo *vi, int attr, int *val) {
     if (attr == 4) { *val = True; return 0; }        /* GLX_RGBA */
     if (attr >= 14 && attr <= 17) { *val = 0; return 0; }  /* no accum */
     int err = glXGetFBConfigAttrib(x, f, attr, val);
+    /* legacy query: report only WINDOW_BIT, hiding pbuffer support */
     if (!err && attr == 0x8010) *val = 1;
     return err;
 }
@@ -580,6 +740,10 @@ void glXDestroyContext(Display *x, GLXContext c) {
         if (eglMakeCurrent(dpy_egl, c->dummy, c->dummy, c->egl)) {
             free_buffers(c);
             rebind(current);
+        } else {
+            /* never delete here: the names would hit the current context */
+            fprintf(stderr, "[glx] DestroyContext: MakeCurrent failed "
+                    "(EGL 0x%x), GL objects may leak\n", eglGetError());
         }
     }
     eglDestroyContext(dpy_egl, c->egl);
@@ -683,11 +847,23 @@ typedef void (*glx_func)(void);
 glx_func glXGetProcAddress(const unsigned char *name) {
     const char *n = (const char *)name;
     /* our own symbols first, so the app gets our glBindFramebuffer */
-    Dl_info self;
-    if ((!strncmp(n, "glX", 3) || !strcmp(n, "glBindFramebuffer")) &&
-        dladdr((void *)glXGetProcAddress, &self)) {
-        void *h = dlopen(self.dli_fname, RTLD_NOW | RTLD_LOCAL);
-        return h ? (glx_func)dlsym(h, n) : NULL;
+    if (!strncmp(n, "glX", 3) || !strcmp(n, "glBindFramebuffer") ||
+        !strcmp(n, "glBindFramebufferOES")) {
+        static void *self_lib;                /* opened once */
+        Dl_info self;
+        if (!self_lib && dladdr((void *)glXGetProcAddress, &self))
+            self_lib = dlopen(self.dli_fname, RTLD_NOW | RTLD_LOCAL);
+        return self_lib ? (glx_func)dlsym(self_lib, n) : NULL;
+    }
+    /* a lookup before any context also marks an old app */
+    if (!made_context && !strcmp(n, "glBegin")) asked_begin = 1;
+    if (libgl && ((current && current->fixed) || asked_begin)) {
+        void *f = dlsym(libgl, n);
+        if (f) return (glx_func)f;
+    }
+    if (asked_begin && !made_context && init_egl() && want_fixed()) {
+        void *f = dlsym(libgl, n);
+        if (f) return (glx_func)f;
     }
     return (glx_func)eglGetProcAddress(n);
 }
