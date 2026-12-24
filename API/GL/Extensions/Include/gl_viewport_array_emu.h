@@ -88,17 +88,16 @@ static char* vpEmu_PatchShader(const char* src, int stage)
 {
     const char* p = src;
     const char* ins = src;
-    while (*p) {
-        const char* e = strchr(p, '\n');
-        size_t n = e ? (size_t)(e - p) : strlen(p);
-        const char* q = p;
-        while (q < p + n && (*q == ' ' || *q == '\t' || *q == '\r')) q++;
-        int skip = (q == p + n)
-                || !strncmp(q, "#version", 8)
-                || !strncmp(q, "#extension", 10)
-                || !strncmp(q, "//", 2);
-        if (!skip) break;
-        p = e ? e + 1 : p + n;
+    for (;;) {   /* skip blanks, line and block comments, #version, #extension */
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (p[0] == '/' && p[1] == '*') {
+            const char* e = strstr(p + 2, "*/");
+            if (!e) break;
+            p = e + 2;
+        } else if (!strncmp(p, "//", 2) || !strncmp(p, "#version", 8) || !strncmp(p, "#extension", 10)) {
+            const char* e = strchr(p, '\n');
+            p = e ? e + 1 : p + strlen(p);
+        } else break;
         ins = p;
     }
     const char* pre = stage == VPEMU_STAGE_GEOMETRY ? vpEmu_GS_Prelude : vpEmu_FS_Prelude;
@@ -129,7 +128,9 @@ static void vpEmu_Init(int W, int H)
         vpEmu.depth[i][2] = vpEmu.depth[i][3] = 0.f;
     }
     vpEmu.scMask = 0;
+#ifndef VPEMU_NO_REAL_VIEWPORT
     glViewport(0, 0, W, H);   /* real viewport = full framebuffer */
+#endif
 }
 
 /* On resize, call vpEmu_Init again (or update only fbW/fbH). */

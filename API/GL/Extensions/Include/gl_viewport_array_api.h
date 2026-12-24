@@ -127,6 +127,17 @@ static int vpApi_RefreshFramebufferSize(void)
             VPAPI_R(glGetRenderbufferParameteriv)(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &rh);
             VPAPI_R(glBindRenderbuffer)(GL_RENDERBUFFER, (GLuint)old);
             w = rw; h = rh;
+        } else if (type == GL_TEXTURE) {   /* 2D textures only */
+            GLint name = 0, level = 0, prev = 0;
+            VPAPI_R(glGetFramebufferAttachmentParameteriv)(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                                           GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &name);
+            VPAPI_R(glGetFramebufferAttachmentParameteriv)(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                                           GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL, &level);
+            VPAPI_R(glGetIntegerv)(GL_TEXTURE_BINDING_2D, &prev);
+            VPAPI_R(glBindTexture)(GL_TEXTURE_2D, (GLuint)name);
+            VPAPI_R(glGetTexLevelParameteriv)(GL_TEXTURE_2D, level, GL_TEXTURE_WIDTH, &w);
+            VPAPI_R(glGetTexLevelParameteriv)(GL_TEXTURE_2D, level, GL_TEXTURE_HEIGHT, &h);
+            VPAPI_R(glBindTexture)(GL_TEXTURE_2D, (GLuint)prev);
         }
     }
     if (w > 0 && h > 0) { vpApi_SetFramebufferSize(w, h); return 1; }
