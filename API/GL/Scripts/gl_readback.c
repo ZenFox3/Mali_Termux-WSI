@@ -222,7 +222,7 @@ static int gti_store_pixels(const unsigned char* tight, int w, int h,
 
 /* Convert the current read framebuffer's color buffer to desktop fmt/type. */
 static int gti_read_color_impl(int x, int y, int w, int h, unsigned fmt, unsigned type, void* px) {
-    int icomps = 0, dst_comps = 0, dst_int = 0, imap[4] = {0}, dmap[4] = {0};
+    int icomps = 0, dst_comps = 0, dst_int = 0, dmap[4] = {0};
     int dbytes = 0, dkind = 0;
     if (!w || !h || !gti_fmt_info(fmt, &dst_comps, &dst_int, dmap)) return 0;
     if (!gti_type_info(type, &dbytes, &dkind)) return 0;
@@ -549,7 +549,7 @@ static unsigned gti_src_ds_format(int* has_depth, int* has_stencil, unsigned* bl
     *has_depth = *has_stencil = 0; *blit_att = 0;
     if (out_tex) *out_tex = 0;
     if (out_level) *out_level = 0;
-    int ds_type = 0, ds_name = 0;
+    int ds_type = 0;
     fap(0x8CA8, 0x821A, 0x8CD0, &ds_type);
     int d_type = 0, s_type = 0;
     if (ds_type) { *has_depth = 1; *has_stencil = 1; }
@@ -630,7 +630,6 @@ static int gti_read_ds_raw(int x, int y, int w, int h, float* depth_out, unsigne
     GTI_RAW(glDisable, G_ui)(0x0B90); /* stencil test */
     GTI_RAW(glDisable, G_ui)(0x0B44); /* cull */
     GTI_RAW(glDisable, G_ui)(0x8C89); /* discard */
-    unsigned char cm[4] = {1,1,1,1};
     GTI_RAW(glColorMask, G_colmask)(1,1,1,1);
     GTI_RAW(glViewport, G_i4)(0,0,w,h);
     /* A depth-only texture source can be sampled directly; combined

@@ -166,7 +166,6 @@ GLC void glLinkProgram(unsigned prog) {
         if (gl_emul_debug_enabled()) fprintf(stderr, "[clipdist] program %u: %d clip distances emulated\n", prog, N);
     }
     double pf_l1 = pf_on() ? pf_now_ms() : 0.0;
-    double pf_r0 = pf_now_ms();
     ud_link_program(prog);
     RP(glLinkProgram, F_ui)(prog);
     ud_program_linked(prog);

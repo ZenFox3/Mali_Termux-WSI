@@ -3362,15 +3362,6 @@ static int wsi_load(mali_ctx* c) {
     return 0;
 }
 
-static int wsi_install(mali_ctx* c) {
-    g_c = c;
-    g_real_gipa = c->gipa;
-    g_real_gdpa = c->gdpa;
-    if (wsi_load(c)) return 1;
-    c->gipa = wsi_gipa;
-    c->gdpa = wsi_gdpa;
-    return 0;
-}
 
 static void wsi_attach(mali_ctx* c) {
     g_c = c;

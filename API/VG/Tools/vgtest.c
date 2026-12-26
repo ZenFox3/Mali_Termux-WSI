@@ -10,7 +10,6 @@
 #include <VG/openvg.h>
 #include <VG/vgu.h>
 #include <VG/vgshim.h>
-#define VG_VGEXT_PROTOTYPES 1
 #include <VG/vgext.h>
 
 #define W 64

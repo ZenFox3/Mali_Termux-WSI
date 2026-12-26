@@ -72,6 +72,8 @@ typedef void (*MRT_u1fv)(int, int, const float*);
 typedef void (*MRT_u2fv)(int, int, const float*);
 typedef void (*MRT_u3fv)(int, int, const float*);
 typedef void (*MRT_u4fv)(int, int, const float*);
+typedef void (*MRT_uniiv)(int, int, const int*);
+typedef void (*MRT_uniuiv)(int, int, const unsigned*);
 typedef void (*MRT_um2fv)(int, int, unsigned char, const float*);
 typedef void (*MRT_um3fv)(int, int, unsigned char, const float*);
 typedef void (*MRT_um4fv)(int, int, unsigned char, const float*);
@@ -129,8 +131,8 @@ static struct {
     MRT_guiv getuniformiv;
     MRT_guuiv getuniformuiv;
     MRT_u1fv u1fv; MRT_u2fv u2fv; MRT_u3fv u3fv; MRT_u4fv u4fv;
-    MRT_u1fv u1iv; MRT_u2fv u2iv; MRT_u3fv u3iv; MRT_u4fv u4iv;
-    MRT_u1fv u1uiv; MRT_u2fv u2uiv; MRT_u3fv u3uiv; MRT_u4fv u4uiv;
+    MRT_uniiv u1iv, u2iv, u3iv, u4iv;
+    MRT_uniuiv u1uiv, u2uiv, u3uiv, u4uiv;
     MRT_um2fv um2fv; MRT_um3fv um3fv; MRT_um4fv um4fv;
     MRT_rp readpixels;
     MRT_bit bindimg;
@@ -328,18 +330,17 @@ static int mrt_parse_outputs(const char* s, size_t n, mrt_decl* ds, int max,
         }
         if (brace || semi >= n) { i = j; continue; }
         /* locate 'out' token after closing paren */
-        size_t out_s = 0, out_e = 0;
+        size_t out_e = 0;
         int has_out = 0, bad = 0;
         for (size_t k = rp; k < semi; ) {
             if (!mrt_idch(s[k])) { k++; continue; }
             size_t e = k; while (e < semi && mrt_idch(s[e])) e++;
-            if (mrt_kw(s, k, e, "out")) { has_out = 1; out_s = k; out_e = e; }
+            if (mrt_kw(s, k, e, "out")) { has_out = 1; out_e = e; }
             if (mrt_kw(s, k, e, "uniform") || mrt_kw(s, k, e, "buffer")) bad = 1;
             k = e;
         }
         if (!has_out || bad) { i = rp; continue; }
         /* parse type and variable name after out */
-        size_t first_id_s = 0, first_id_e = 0;
         size_t name_s = 0, name_e = 0;
         int nid = 0, has_comma = 0;
         for (size_t k = out_e; k < semi; ) {
@@ -352,8 +353,7 @@ static int mrt_parse_outputs(const char* s, size_t n, mrt_decl* ds, int max,
                        mrt_kw(s, k, e, "noperspective") || mrt_kw(s, k, e, "centroid") ||
                        mrt_kw(s, k, e, "sample") || mrt_kw(s, k, e, "patch");
             if (!prec && !qual) {
-                if (!nid) { first_id_s = k; first_id_e = e; }
-                else { name_s = k; name_e = e; }
+                if (nid) { name_s = k; name_e = e; }
                 nid++;
             }
             k = e;
@@ -746,13 +746,13 @@ static void mrt_link_program(unsigned prog) {
     if (!MR.getattached) return;
     MR.getattached(prog, 32, &nsh, shs);
     if (nsh <= 0) return;
-    unsigned fsh = 0; mrt_shader* si = NULL;
+    mrt_shader* si = NULL;
     for (int i = 0; i < nsh; i++) {
         int ty = 0;
         MR.getshaderiv(shs[i], 0x8B4F, &ty);
         if (ty == 0x8B30) {
             mrt_shader* s = mrt_sh_at(shs[i], 0);
-            if (s && s->has_extra && s->full) { fsh = shs[i]; si = s; break; }
+            if (s && s->has_extra && s->full) { si = s; break; }
         }
     }
     if (!si) return;

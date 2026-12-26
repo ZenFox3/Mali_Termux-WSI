@@ -1126,8 +1126,8 @@ static void dx_drawdbg(const char* fn, int a, int b, int c) {
     fprintf(stderr, "[draw] %s prog=%d fbo=%d vp=%d,%d,%d,%d a=%d b=%d c=%d\n", fn, prog, fb, vp[0],vp[1],vp[2],vp[3], a,b,c);
     if (prog == 483 || prog == 368 || prog == 776) {
         int blend=0, depth=0, scissor=0, bs=0, bd=0, bas=0, bad=0, df=0, sb[4]={0,0,0,0}, cm[4]={0,0,0,0};
-        typedef void (*P_ie)(unsigned); typedef unsigned char (*P_ise)(unsigned);
-        typedef void (*P_gi2)(unsigned, int*); typedef void (*P_gb4)(unsigned, int*);
+        typedef unsigned char (*P_ise)(unsigned);
+        typedef void (*P_gi2)(unsigned, int*);
         P_ise ise=(P_ise)dlsym(G_mali,"glIsEnabled"); P_gi2 gi2=(P_gi2)dlsym(G_mali,"glGetIntegerv");
         if (ise && gi2) {
             blend=ise(0x0BE2); depth=ise(0x0B71); scissor=ise(0x0C11);

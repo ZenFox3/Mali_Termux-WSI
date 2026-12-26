@@ -17,7 +17,6 @@
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <VG/openvg.h>
-#define VG_VGEXT_PROTOTYPES 1
 #include <VG/vgext.h>
 #include "tesselator.h"   /* libtess2 */
 #include <VG/vgshim.h>

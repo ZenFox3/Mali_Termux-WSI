@@ -3038,7 +3038,7 @@ static void lf_param_kind_words(const char* t, size_t L, int* f, int* u, int* si
             for (size_t z = z0; z < wl; z++)
                 if (!((w[z] >= '0' && w[z] <= '9') || w[z] == 'x')) { ok = 0; break; }
             if (ok && wl > z0) *f = 1;
-        } else if (wl == 4 && !memcmp(w, "uint", 4) ||
+        } else if ((wl == 4 && !memcmp(w, "uint", 4)) ||
                    (wl >= 5 && !memcmp(w, "uint", 4) && wl <= 7) ||
                    (wl >= 5 && !memcmp(w, "uvec", 4) && wl <= 5) ||
                    (wl >= 5 && !memcmp(w, "uchar", 5)) ||
@@ -3202,7 +3202,6 @@ static int lf_promote_call_line(const char* line, size_t L, const char* fn, cons
                 while (c1 > c0 && (line[c1 - 1] == ' ' || line[c1 - 1] == '\t' || line[c1 - 1] == '\n')) c1--;
                 int kind = (idx < pi->maxn) ? pi->kind[idx] : 0;
                 int need = 0;
-                const char* rename = NULL;
                 size_t rnlen = 0;
                 char lit[256];
                 if (c1 > c0 && kind) {
@@ -3985,9 +3984,9 @@ static char* lf_fix_enum_literals(const char* text) {
                 }
                 if (lf_digit(c) && !(k > 0 && (lf_alpha(l[k-1]) || lf_digit(l[k-1]) || l[k-1] == '_' || l[k-1] == '.'))) {
                     size_t j = k;
-                    int is_hex = 0, is_float = 0, is_u = 0;
+                    int is_float = 0, is_u = 0;
                     if (c == '0' && j + 1 < ll && (l[j+1] == 'x' || l[j+1] == 'X')) {
-                        is_hex = 1; j += 2;
+                        j += 2;
                         while (j < ll && ((l[j] >= '0' && l[j] <= '9') ||
                                (l[j] >= 'a' && l[j] <= 'f') || (l[j] >= 'A' && l[j] <= 'F'))) j++;
                         if (j < ll && (l[j] == 'u' || l[j] == 'U')) { is_u = 1; j++; }
@@ -4093,9 +4092,9 @@ static char* lf_fix_uint_ternaries(const char* text) {
                     }
                     if (c == '?') after_q = 1;
                     if (after_q && lf_digit(c) && !(k > p && (lf_alpha(text[k-1]) || lf_digit(text[k-1]) || text[k-1] == '_' || text[k-1] == '.'))) {
-                        size_t j = k; int is_hex = 0, is_float = 0, is_u = 0;
+                        size_t j = k; int is_float = 0, is_u = 0;
                         if (c == '0' && j + 1 < q && (text[j+1] == 'x' || text[j+1] == 'X')) {
-                            is_hex = 1; j += 2;
+                            j += 2;
                             while (j < q && ((text[j] >= '0' && text[j] <= '9') || (text[j] >= 'a' && text[j] <= 'f') || (text[j] >= 'A' && text[j] <= 'F'))) j++;
                             if (j < q && (text[j] == 'u' || text[j] == 'U')) { is_u = 1; j++; }
                         } else {

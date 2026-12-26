@@ -6,7 +6,6 @@
 #include <math.h>
 #include <VG/openvg.h>
 #include <VG/vgu.h>
-#define VG_VGEXT_PROTOTYPES 1
 #include <VG/vgext.h>   /* vgParametricFilterKHR, vgIterativeAverageBlurKHR, VG_PF_*_KHR */
 #include <VG/vgshim.h>
 

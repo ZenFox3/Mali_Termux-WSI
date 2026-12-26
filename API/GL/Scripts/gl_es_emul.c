@@ -3010,7 +3010,7 @@ static char* gv_virtualize_compute(const char* b, size_t n, size_t* out_n) {
             if (j - i == 4 && !memcmp(b2 + i, "main", 4)) {
                 size_t q = j; while (q < b2n && s1d_ws(b2[q])) q++;
                 if (q < b2n && b2[q] == '(') {
-                    int d = 0; size_t op = q, cl = q;
+                    int d = 0; size_t cl = q;
                     for (; cl < b2n; cl++) { if (b2[cl] == '(') d++; else if (b2[cl] == ')' && --d == 0) { cl++; break; } }
                     size_t br = cl; while (br < b2n && s1d_ws(b2[br])) br++;
                     if (d == 0 && br < b2n && b2[br] == '{') {
@@ -3187,13 +3187,12 @@ static char* gl_add_default_image_formats(const char* b, size_t n, size_t* out_n
         size_t le = ls; while (le < n && b[le] != '\n') le++;
         /* find a 'uniform' word and an image type on this line */
         int has_uniform = 0, has_image = 0;
-        size_t uword = 0;
         for (size_t i = ls; i < le; ) {
             if (b[i] == '/' && i + 1 < le && b[i + 1] == '/') break;
             if (!gl_idch(b[i])) { i++; continue; }
             size_t j = i; while (j < le && gl_idch(b[j])) j++;
             size_t wl = j - i;
-            if (wl == 7 && !memcmp(b + i, "uniform", 7)) { has_uniform = 1; uword = i; }
+            if (wl == 7 && !memcmp(b + i, "uniform", 7)) { has_uniform = 1; }
             if (gl_is_image_type_tok(b + i, wl)) has_image = 1;
             i = j;
         }
@@ -6180,7 +6179,6 @@ static void img_prepare_draw(void) {
                 want.format = 0x8058;
             }
             want.valid = 1;
-            int view_copy = 0;
             if (want.tex) {
                 tv_view* vv = tv_view_find(want.tex);
                 if (vv) {
@@ -6188,7 +6186,6 @@ static void img_prepare_draw(void) {
                     for (int fi = 0; fi < nfa; fi++) if (fatt[fi] == vv->orig) { conf = 1; break; }
                     if (conf && tv_ensure_storage(vv)) {
                         if (vv->numlayers == 1) want.layered = 0;
-                        view_copy = 1;
                         vv->dirty = 1;
                     } else {
                         want.tex = vv->orig;
