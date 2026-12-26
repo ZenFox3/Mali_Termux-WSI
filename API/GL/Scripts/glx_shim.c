@@ -3823,6 +3823,27 @@ static void* glx_self_sym(const char* n) {
     return h ? dlsym(h, n) : NULL;
 }
 
+/* ARB names with the same signature and behaviour as the core function */
+static void* glx_arb_alias(const char* name) {
+    static const char* const arb[] = {
+        "glDrawBuffersARB", "glClampColorARB", "glBlendEquationiARB",
+        "glBlendEquationSeparateiARB", "glBlendFunciARB", "glBlendFuncSeparateiARB",
+        "glProgramParameteriARB", "glFramebufferTextureARB", "glFramebufferTextureLayerARB",
+        "glGenQueriesARB", "glDeleteQueriesARB", "glIsQueryARB",
+        "glBeginQueryARB", "glEndQueryARB", "glGetQueryivARB",
+        "glGetQueryObjectivARB", "glGetQueryObjectuivARB", "glMinSampleShadingARB",
+        "glTexBufferARB",
+    };
+    for (unsigned i = 0; i < sizeof arb / sizeof arb[0]; i++) {
+        if (strcmp(name, arb[i])) continue;
+        char core[64];
+        snprintf(core, sizeof core, "%.*s", (int)(strlen(name) - 3), name);
+        void* f = glx_self_sym(core);
+        return f ? f : eglGetProcAddress(core);
+    }
+    return NULL;
+}
+
 static void* glx_gpa(const char* name) {
     static const struct { const char* n; void* f; } tab[] = {
         GPA(glXChooseVisual), GPA(glXCreateContext), GPA(glXCreateNewContext),
@@ -3855,6 +3876,7 @@ static void* glx_gpa(const char* name) {
     }
     { void* me = glx_self_sym(name); if (me) return me; }
     void* r = eglGetProcAddress(name);
+    if (!r) r = glx_arb_alias(name);
     if (!r && glx_debug_enabled())
         fprintf(stderr, "[glx] GetProcAddress('%s') -> NULL\n", name);
     return r;
