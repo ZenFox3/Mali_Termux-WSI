@@ -1370,7 +1370,7 @@ static int glx_fbattr(void* ed, void* cfg, int attr, int* v) {
     case 0x23: *v = 0x8000; return 0;                    /* TRANSPARENT_TYPE = NONE */
     case 0x800B: *v = c->visual_id; return 0;            /* GLX_VISUAL_ID */
     case 0x800C: *v = 0; return 0;                       /* GLX_SCREEN */
-    case 0x25: case 0x26: case 0x27: case 0x28: *v = 0; return 0;  /* TRANSPARENT_*_VALUE */
+    case 0x24: case 0x25: case 0x26: case 0x27: case 0x28: *v = 0; return 0;  /* TRANSPARENT_*_VALUE */
     case 0x8010: *v = c->drawable_type; return 0;
     case 0x8011: *v = 1; return 0;                       /* RENDER_TYPE = RGBA_BIT */
     case 0x8012: *v = c->x_renderable; return 0;
