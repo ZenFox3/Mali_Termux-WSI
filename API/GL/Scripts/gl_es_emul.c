@@ -1357,6 +1357,26 @@ GLC void glClipControl(unsigned origin, unsigned depth) {
 }
 
 
+/* GL 4.3+: GL_NUM_SHADING_LANGUAGE_VERSIONS and the indexed GLSL version strings */
+static const struct { int gl; const char* s; } emu_glsl[] = {
+    { 46, "460" }, { 46, "460 compatibility" }, { 45, "450" }, { 45, "450 compatibility" },
+    { 44, "440" }, { 44, "440 compatibility" }, { 43, "430" }, { 43, "430 compatibility" },
+    { 0, "420" }, { 0, "410" }, { 0, "400" }, { 0, "330" }, { 0, "150" }, { 0, "140" },
+    { 0, "130" }, { 0, "120" }, { 0, "" },   /* "" means GLSL 1.10 */
+    { 0, "320 es" }, { 0, "310 es" }, { 0, "300 es" }, { 0, "100" },
+};
+
+/* returns how many entries apply; stores entry `index` in *out if out is set */
+static int emu_glsl_list(int g, unsigned index, const char** out) {
+    int n = 0;
+    for (unsigned i = 0; i < sizeof emu_glsl / sizeof emu_glsl[0]; i++) {
+        if (emu_glsl[i].gl > g) continue;
+        if (out && (unsigned)n == index) *out = emu_glsl[i].s;
+        n++;
+    }
+    return n;
+}
+
 /* ===== C) Version and Extensions Query ===== */
 GLC const unsigned char* glGetString(unsigned name) {
     const unsigned char* r = RP(glGetString, F_gstr)(name);
@@ -1477,6 +1497,7 @@ GLC void glGetIntegerv(unsigned pname, int* v) {
 
 
     int gg = gl_emu_ver();
+    if (ver == 3 && pname == 0x82E9 && gg >= 43 && gg != 121) { *v = emu_glsl_list(gg, 0, NULL); return; }
     if (ver >= 1 && pname == 0x821B) { *v = gg == 121 ? 1 : gg / 10; return; }
     if (ver >= 1 && pname == 0x821C) { *v = gg == 121 ? 2 : gg % 10; return; }
     if (ver >= 1 && pname == 0x825B && gg >= 41 && gg != 121) { *v = 1; return; }   /* GL_MAX_VIEWPORTS */
@@ -1579,6 +1600,11 @@ GLC void glGetIntegerv(unsigned pname, int* v) {
 
 GLC const unsigned char* glGetStringi(unsigned name, unsigned index) {
     if (gl_trace_on() && index == 0) printf("[trace] glGetStringi(0x%x, 0..)\n", name);
+    if (name == 0x8B8C && emu_ver() == 3 && gl_emu_ver() >= 43 && gl_emu_ver() != 121) {
+        const char* v = NULL;
+        emu_glsl_list(gl_emu_ver(), index, &v);
+        if (v) return (const unsigned char*)v;
+    }
     if (name == 0x1F03 && emu_ver() == 3) {
         if (getenv("GLX_HIDE_EXT")) {
             ext_build();
