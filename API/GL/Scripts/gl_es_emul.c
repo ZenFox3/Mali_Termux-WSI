@@ -1592,10 +1592,6 @@ GLC void glGetIntegerv(unsigned pname, int* v) {
         break;
     }
     }
-    if (gl_emul_debug_enabled()) {
-        unsigned e = RP(glGetError, unsigned (*)(void))();
-        if (e) fprintf(stderr, "[gl-err] glGetIntegerv(0x%x) -> 0x%x\n", pname, e);
-    }
 }
 
 GLC const unsigned char* glGetStringi(unsigned name, unsigned index) {

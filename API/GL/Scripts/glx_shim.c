@@ -1297,10 +1297,31 @@ static int glx_cfg_cmp(const glx_fbconfig* a, const glx_fbconfig* b)
     return 0;
 }
 
+/* GLX_ATTR_DEBUG=1: log what the application asks for and what it gets. */
+static int glx_attr_debug(void) {
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("GLX_ATTR_DEBUG"); v = e && e[0] && e[0] != '0'; }
+    return v;
+}
+
+static void glx_log_attribs(const char* what, const int* a, int fb) {
+    if (!glx_attr_debug()) return;
+    fprintf(stderr, "[glx-attr] %s:", what);
+    for (int i = 0; a && a[i]; ) {
+        int k = a[i++];
+        /* glXChooseVisual: USE_GL, RGBA, DOUBLEBUFFER, STEREO have no value */
+        if (!fb && (k == 1 || k == 4 || k == 5 || k == 6)) { fprintf(stderr, " 0x%x", k); continue; }
+        int v = a[i++];
+        fprintf(stderr, " 0x%x=%d(0x%x)", k, v, (unsigned)v);
+    }
+    fprintf(stderr, "\n");
+}
+
 static int glx_choose(void* ed, const int* a, int fb, void** out, int max)
 {
     glx_ensure_configs(ed);
     if (!out || max <= 0 || !glx_cfgs_ready) return 0;
+    glx_log_attribs(fb ? "ChooseFBConfig" : "ChooseVisual", a, fb);
 
     int only_id = -1;
     if (a) {
@@ -1346,7 +1367,7 @@ static int glx_choose(void* ed, const int* a, int fb, void** out, int max)
 }
 
 /* GLX_* (attribute) -> value, from the per-config wrapper. 0 = ok, 2 = BAD_ATTRIBUTE */
-static int glx_fbattr(void* ed, void* cfg, int attr, int* v) {
+static int glx_fbattr_raw(void* ed, void* cfg, int attr, int* v) {
     (void)ed;
     glx_fbconfig* c = glx_find_cfg(cfg);
     if (!c || !v) return 2;
@@ -1374,6 +1395,7 @@ static int glx_fbattr(void* ed, void* cfg, int attr, int* v) {
     case 0x8010: *v = c->drawable_type; return 0;
     case 0x8011: *v = 1; return 0;                       /* RENDER_TYPE = RGBA_BIT */
     case 0x8012: *v = c->x_renderable; return 0;
+    case 0x8060: *v = 0x8063; return 0;              /* SWAP_METHOD_OML = SWAP_UNDEFINED_OML */
     case 0x8013: *v = c->id; return 0;                   /* GLX_FBCONFIG_ID */
     case 0x8016: case 0x8017: *v = 4096; return 0;
     case 0x8018: *v = 4096 * 4096; return 0;
@@ -1387,6 +1409,20 @@ static int glx_fbattr(void* ed, void* cfg, int attr, int* v) {
     case 100001: *v = c->samples; return 0;
     default: if (glx_debug_enabled()) fprintf(stderr,"[glx] FBattr 0x%x unsupported\n",attr); return 2;
     }
+}
+
+static int glx_fbattr(void* ed, void* cfg, int attr, int* v) {
+    int r = glx_fbattr_raw(ed, cfg, attr, v);
+    if (glx_attr_debug()) {
+        glx_fbconfig* c = glx_find_cfg(cfg);
+        if (!r && v)
+            fprintf(stderr, "[glx-attr] get cfg=%d attr=0x%x -> %d(0x%x)\n",
+                    c ? c->id : -1, attr, *v, (unsigned)*v);
+        else
+            fprintf(stderr, "[glx-attr] get cfg=%d attr=0x%x -> error %d\n",
+                    c ? c->id : -1, attr, r);
+    }
+    return r;
 }
 
 static void* glx_default_cfg(void* ed) {
@@ -2302,6 +2338,7 @@ GLX_EXPORT void* glXCreateNewContext(void* dpy, void* cfg, int render_type, void
 
 GLX_EXPORT void* glXCreateContextAttribsARB(void* dpy, void* cfg, void* share, int direct, const int* at) {
     (void)direct;
+    glx_log_attribs("CreateContextAttribs", at, 1);
     int major = 0, minor = 0, profile = 0, flags = 0, strat = 0;
     for (; at && *at; at += 2) {
         if (at[0] == 0x2091) major = at[1];              /* CONTEXT_MAJOR_VERSION_ARB */
