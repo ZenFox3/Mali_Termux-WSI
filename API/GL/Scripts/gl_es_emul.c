@@ -463,7 +463,7 @@ static int emu_ver(void) { return (T_glx.ctx && !T_glx.ctx->es_native) ? T_glx.c
 static const int gl_emu_valid[] = { 11, 12, 13, 14, 15, 20, 21, 30, 31, 32, 33, 40, 41, 42, 43, 44, 45, 46 };
 #define GL_EMU_COMPAT_ES1  15      /* ES1 ctx -> "1.5" */
 #define GL_EMU_COMPAT_ES2  21      /* ES2 ctx -> "2.1" */
-#define GL_EMU_COMPAT_ES3  32
+#define GL_EMU_COMPAT_ES3  33
 static int gl_emu_max_core(void) { return gl_emu_valid[sizeof gl_emu_valid / sizeof gl_emu_valid[0] - 1]; }
 
 static int gl_emu_ver(void) {
@@ -491,7 +491,9 @@ static int gl_emu_ver(void) {
     int pm = T_glx.ctx ? T_glx.ctx->profile_mask : 0;
 
     if (envv <= 0) {
-        /* compat: 2.0 .. 3.2 */
+        /* non-core ES3 context: the requested version is only a minimum */
+        if (pm != 1 && ev >= 3) best = GL_EMU_COMPAT_ES3;
+        /* compat: 2.0 .. 4.6 */
         if (pm == 2 && best > GL_EMU_COMPAT_ES3) best = GL_EMU_COMPAT_ES3;
         /* core: 3.3 .. 4.6 (only if the underlying context is ES3) */
         if (pm == 1 && ev >= 3 && best < 33) best = 33;
@@ -508,7 +510,7 @@ static int gl_emu_profile(int g) {
     if (g <= 32) return 2;
     int pm = T_glx.ctx ? T_glx.ctx->profile_mask : 0;
     if (getenv("GLX_GL")) return 1;
-    return pm == 2 ? 2 : 1;
+    return pm == 1 ? 1 : 2;
 }
 
 static const char* gl_glsl_for(int g) {
@@ -542,38 +544,99 @@ static int gl43(void) { return gl_emu_ver() >= 43; }
 
 /* ===== B) ARB extensions genuinely covered by ES 3.2 ===== */
 static const char* const emu_arb3[] = {
-    "GL_ARB_vertex_array_object", "GL_ARB_framebuffer_object", "GL_ARB_texture_storage",
-    "GL_ARB_draw_elements_base_vertex", "GL_ARB_copy_image", "GL_ARB_buffer_storage", "GL_ARB_multi_bind",
-    "GL_ARB_ES2_compatibility", "GL_ARB_ES3_compatibility", "GL_ARB_vertex_buffer_object",
-    "GL_ARB_uniform_buffer_object", "GL_ARB_sampler_objects", "GL_ARB_instanced_arrays",
-    "GL_ARB_draw_instanced", "GL_ARB_map_buffer_range", "GL_ARB_texture_rg",
-    "GL_ARB_texture_non_power_of_two", "GL_ARB_depth_texture", "GL_ARB_texture_cube_map_array",
-    "GL_EXT_framebuffer_object",
-    "GL_ARB_transform_feedback2", "GL_ARB_ES3_2_compatibility", "GL_ARB_copy_buffer",
-    "GL_ARB_texture_compression", "GL_EXT_texture_compression_s3tc",
-    "GL_ARB_sync", "GL_ARB_texture_float", "GL_ARB_half_float_pixel", "GL_EXT_texture_compression_dxt1",
-    "GL_EXT_texture_compression_s3tc_srgb", "GL_EXT_texture_compression_rgtc", "GL_ARB_texture_compression_rgtc",
-    "GL_ARB_texture_compression_bptc", "GL_ATI_meminfo", "GL_NVX_gpu_memory_info",
-    "GL_EXT_blend_func_extended",
-    "GL_ARB_clip_control", "GL_ARB_shader_draw_parameters",
-    "GL_EXT_memory_object", "GL_EXT_memory_object_fd",
-    "GL_ARB_shader_objects", "GL_ARB_vertex_shader", "GL_ARB_fragment_shader", "GL_ARB_shading_language_100",
-    "GL_EXT_semaphore", "GL_EXT_semaphore_fd", "GL_ARB_explicit_uniform_location",
-      "GL_ARB_robustness",
-    /* from here: last 29, only on 4.3+ (see EMU_N3) */
-    "GL_ARB_compute_shader", "GL_ARB_shader_storage_buffer_object", "GL_ARB_shader_image_load_store",
-    "GL_ARB_shader_atomic_counters", "GL_ARB_program_interface_query",
-    "GL_ARB_vertex_attrib_binding", "GL_ARB_framebuffer_no_attachments", "GL_ARB_texture_storage_multisample",
-    "GL_ARB_draw_indirect", "GL_ARB_ES3_1_compatibility", "GL_ARB_clear_buffer_object", "GL_ARB_direct_state_access", "GL_ARB_query_buffer_object", "GL_ARB_gl_spirv", "GL_ARB_spirv_extensions",
+    /* ---- always listed on an ES3 context, grouped by GL core version ---- */
+    /* GL 1.3-2.1 */
+    "GL_ARB_texture_compression", "GL_ARB_vertex_buffer_object", "GL_ARB_depth_texture",
+    "GL_ARB_texture_non_power_of_two", "GL_ARB_half_float_pixel", "GL_ARB_texture_float",
+    "GL_ARB_shader_objects", "GL_ARB_vertex_shader", "GL_ARB_fragment_shader",
+    "GL_ARB_shading_language_100",
+    /* GL 3.0 */
+    "GL_ARB_framebuffer_object", "GL_ARB_vertex_array_object", "GL_ARB_map_buffer_range",
+    "GL_ARB_texture_rg", "GL_ARB_texture_compression_rgtc",
+    /* GL 3.1 */
+    "GL_ARB_copy_buffer", "GL_ARB_draw_instanced", "GL_ARB_uniform_buffer_object",
+    /* GL 3.2 */
+    "GL_ARB_draw_elements_base_vertex", "GL_ARB_sync",
+    /* GL 3.3 */
+    "GL_ARB_sampler_objects", "GL_ARB_instanced_arrays",
+    /* GL 4.0 */
+    "GL_ARB_transform_feedback2", "GL_ARB_texture_cube_map_array",
+    /* GL 4.1 */
+    "GL_ARB_ES2_compatibility",
+    /* GL 4.2 */
+    "GL_ARB_texture_storage", "GL_ARB_texture_compression_bptc",
+    /* GL 4.3 */
+    "GL_ARB_ES3_compatibility", "GL_ARB_copy_image", "GL_ARB_explicit_uniform_location",
+    /* GL 4.4 */
+    "GL_ARB_buffer_storage", "GL_ARB_multi_bind",
+    /* GL 4.5 */
+    "GL_ARB_clip_control",
+    /* GL 4.6 */
+    "GL_ARB_shader_draw_parameters",
+    /* GL (not tied to core: EXT / vendor / other ARB) */
+    "GL_EXT_framebuffer_object", "GL_ARB_ES3_2_compatibility", "GL_EXT_texture_compression_s3tc",
+    "GL_EXT_texture_compression_dxt1", "GL_EXT_texture_compression_s3tc_srgb",
+    "GL_EXT_texture_compression_rgtc", "GL_ATI_meminfo", "GL_NVX_gpu_memory_info",
+    "GL_EXT_blend_func_extended", "GL_EXT_memory_object", "GL_EXT_memory_object_fd",
+    "GL_EXT_semaphore", "GL_EXT_semaphore_fd", "GL_ARB_robustness",
+    /* ---- only on GL 4.3+ (see EMU_N43), grouped by GL core version ---- */
+    /* GL 1.3-2.1 */
+    "GL_ARB_multitexture", "GL_ARB_point_sprite", "GL_ARB_occlusion_query", "GL_ARB_draw_buffers",
+    "GL_ARB_pixel_buffer_object",
+    /* GL 3.0 */
+    "GL_ARB_half_float_vertex", "GL_ARB_depth_buffer_float", "GL_ARB_color_buffer_float",
+    "GL_ARB_framebuffer_sRGB",
+    /* GL 3.1 */
+    "GL_ARB_texture_buffer_object", "GL_ARB_texture_rectangle",
+    /* GL 3.2 */
+    "GL_ARB_geometry_shader4", "GL_ARB_seamless_cube_map", "GL_ARB_texture_multisample",
+    "GL_ARB_depth_clamp", "GL_ARB_fragment_coord_conventions", "GL_ARB_provoking_vertex",
+    "GL_ARB_vertex_array_bgra",
+    /* GL 3.3 */
+    "GL_ARB_blend_func_extended", "GL_ARB_explicit_attrib_location", "GL_ARB_occlusion_query2",
+    "GL_ARB_shader_bit_encoding", "GL_ARB_texture_rgb10_a2ui", "GL_ARB_texture_swizzle",
+    "GL_ARB_timer_query", "GL_ARB_vertex_type_2_10_10_10_rev",
+    /* GL 4.0 */
+    "GL_ARB_transform_feedback3", "GL_ARB_draw_indirect", "GL_ARB_draw_buffers_blend",
+    "GL_ARB_sample_shading", "GL_ARB_tessellation_shader", "GL_ARB_texture_buffer_object_rgb32",
+    "GL_ARB_texture_gather", "GL_ARB_texture_query_lod", "GL_ARB_gpu_shader5",
+    /* GL 4.1 */
+    "GL_ARB_get_program_binary", "GL_ARB_separate_shader_objects", "GL_ARB_shader_precision",
+    "GL_ARB_viewport_array",
+    /* GL 4.2 */
+    "GL_ARB_shader_image_load_store", "GL_ARB_shader_atomic_counters", "GL_ARB_base_instance",
+    "GL_ARB_shading_language_420pack", "GL_ARB_shading_language_packing",
+    "GL_ARB_internalformat_query", "GL_ARB_map_buffer_alignment",
+    "GL_ARB_transform_feedback_instanced", "GL_ARB_conservative_depth",
+    "GL_ARB_compressed_texture_pixel_storage",
+    /* GL 4.3 */
+    "GL_ARB_compute_shader", "GL_ARB_shader_storage_buffer_object",
+    "GL_ARB_program_interface_query", "GL_ARB_vertex_attrib_binding",
+    "GL_ARB_framebuffer_no_attachments", "GL_ARB_texture_storage_multisample",
+    "GL_ARB_clear_buffer_object", "GL_ARB_arrays_of_arrays", "GL_ARB_fragment_layer_viewport",
+    "GL_ARB_internalformat_query2", "GL_ARB_invalidate_subdata", "GL_ARB_multi_draw_indirect",
+    "GL_ARB_robust_buffer_access_behavior", "GL_ARB_shader_image_size", "GL_ARB_stencil_texturing",
+    "GL_ARB_texture_buffer_range", "GL_ARB_texture_query_levels", "GL_ARB_texture_view",
+    /* GL 4.4 */
+    "GL_ARB_query_buffer_object", "GL_ARB_clear_texture", "GL_ARB_enhanced_layouts",
+    "GL_ARB_texture_mirror_clamp_to_edge", "GL_ARB_texture_stencil8",
+    "GL_ARB_vertex_type_10f_11f_11f_rev",
+    /* GL 4.5 */
+    "GL_ARB_direct_state_access", "GL_ARB_ES3_1_compatibility",
     "GL_ARB_conditional_render_inverted", "GL_ARB_cull_distance", "GL_ARB_derivative_control",
-    "GL_ARB_get_texture_sub_image", "GL_ARB_texture_barrier", "GL_KHR_context_flush_control",
-    "GL_ARB_indirect_parameters", "GL_ARB_pipeline_statistics_query", "GL_ARB_polygon_offset_clamp",
+    "GL_ARB_get_texture_sub_image", "GL_ARB_texture_barrier", "GL_ARB_shader_texture_image_samples",
+    /* GL 4.6 */
+    "GL_ARB_gl_spirv", "GL_ARB_spirv_extensions", "GL_ARB_indirect_parameters",
+    "GL_ARB_pipeline_statistics_query", "GL_ARB_polygon_offset_clamp",
     "GL_ARB_shader_atomic_counter_ops", "GL_ARB_shader_group_vote",
-    "GL_ARB_texture_filter_anisotropic", "GL_ARB_transform_feedback_overflow_query", "GL_KHR_no_error",
+    "GL_ARB_texture_filter_anisotropic", "GL_ARB_transform_feedback_overflow_query",
+    /* GL 4.3-4.6 (KHR / compat) */
+    "GL_KHR_context_flush_control", "GL_KHR_no_error",
 };
 
 #define EMU_ALL  ((int)(sizeof emu_arb3 / sizeof emu_arb3[0]))
-#define EMU_N3 (gl43() ? EMU_ALL : EMU_ALL - 29)
+#define EMU_N43  92   /* number of trailing 4.3+ entries */
+#define EMU_N3   (gl43() ? EMU_ALL : EMU_ALL - EMU_N43)
 
 static const char emu_arb1[] =
     " GL_ARB_multitexture GL_ARB_vertex_buffer_object GL_ARB_texture_env_combine"

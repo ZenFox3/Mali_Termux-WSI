@@ -2189,7 +2189,7 @@ for (int y = 0; y < h; y++) {
 }
 
 /* ---------- Contexts ---------- */
-/* Select ES version: GLX_ES (env) > requested by app at creation > imported by app > default ES2 */
+/* Select ES version: GLX_ES (env) > requested by app at creation > imported by app > default ES3 */
 static int glx_es_version_ex(int major, int profile, int have_attribs,
                              int robust, int reset) {
     const char* e = getenv("GLX_ES");
@@ -2213,10 +2213,10 @@ static int glx_es_version_ex(int major, int profile, int have_attribs,
                !(have_attribs && major >= 2 && (robust || reset))) {
         v = 1; why = "app imports fixed-function calls only";
     } else if (a == 2) {
-        v = 2; why = "app imports shader functions";
+        v = 3; why = "app imports shader functions";
 } else {
     const char* d = getenv("GLX_DEFAULT_ES");
-    v = (d && atoi(d) == 3) ? 3 : 2;
+    v = (d && atoi(d) == 2) ? 2 : 3;
     why = "default fallback, app analysis inconclusive";
 }
     if (glx_debug_enabled()) {
