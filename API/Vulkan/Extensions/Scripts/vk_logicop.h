@@ -1,4 +1,4 @@
-/* PARTIAL logicOp through fixed-function blending. Opt-in: VK_EMU_LOGICOP=1.
+/* PARTIAL logicOp through fixed-function blending. On by default, VK_EMU_LOGICOP=0 turns it off.
  * Supported: CLEAR AND AND_REVERSE COPY AND_INVERTED NO_OP XOR OR, on UNORM
  * attachments. Exact only when source and destination channels are 0 or 1.
  * Other ops and integer formats are drawn as COPY, with a message.
@@ -14,7 +14,7 @@ static pthread_mutex_t lo_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static int wsi_lo_can(VkPhysicalDevice pd) {
     const char* e = getenv("VK_EMU_LOGICOP");
-    if (!e || e[0] != '1') return 0;
+    if (e && e[0] == '0') return 0;
     PFN_vkGetPhysicalDeviceFeatures get = (PFN_vkGetPhysicalDeviceFeatures)
         g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFeatures");
     VkPhysicalDeviceFeatures f = {0};

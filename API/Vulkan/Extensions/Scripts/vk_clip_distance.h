@@ -1,4 +1,7 @@
 /* shaderClipDistance on drivers that lack it: clipping by discard in the fragment shader.
+ * shaderCullDistance on drivers that lack it: a geometry shader drops the triangle.
+ * Culling covers triangle topologies only, no app geometry/tessellation, no wireframe,
+ * and gl_PrimitiveID / gl_CullDistance are not available to the fragment shader.
  * VK_EMU_CLIP=0 off, VK_EMU_CLIP_DUMP=prefix writes prefix.vert.spv / prefix.frag.spv.
  * Not covered: pipelines with geometry/tessellation stages, shader objects,
  * inline shader modules (maintenance5). Fragment side effects (SSBO/image writes)
@@ -7,7 +10,7 @@
 #define WSI_VK_CLIP_DISTANCE_H
 #include "vk_clip_spirv.h"
 
-static int wsi_cd_on;
+static int wsi_cd_on, wsi_cd_clip_on, wsi_cd_cull_on;
 typedef struct cd_mod { VkShaderModule h; uint32_t* code; size_t len; struct cd_mod* next; } cd_mod;
 static cd_mod* cd_mods;
 static pthread_mutex_t cd_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -22,7 +25,21 @@ static int wsi_cd_can(VkPhysicalDevice pd) {
     return !f.shaderClipDistance;
 }
 
+static int wsi_cull_can(VkPhysicalDevice pd) {
+    const char* off = getenv("VK_EMU_CULL");
+    if (off && off[0] == '0') return 0;
+    PFN_vkGetPhysicalDeviceFeatures get = (PFN_vkGetPhysicalDeviceFeatures)
+        g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFeatures");
+    VkPhysicalDeviceFeatures f = {0};
+    if (get) get(pd, &f);
+    return !f.shaderCullDistance && f.geometryShader;
+}
+
 static void wsi_cd_limits(VkPhysicalDevice pd, VkPhysicalDeviceLimits* l) {
+    if (wsi_cull_can(pd)) {
+        if (l->maxCullDistances < 8) l->maxCullDistances = 8;
+        if (l->maxCombinedClipAndCullDistances < 8) l->maxCombinedClipAndCullDistances = 8;
+    }
     if (!wsi_cd_can(pd)) return;
     if (l->maxClipDistances < 8) l->maxClipDistances = 8;
     if (l->maxCombinedClipAndCullDistances < 8) l->maxCombinedClipAndCullDistances = 8;
@@ -93,7 +110,7 @@ static VkResult VKAPI_CALL wsi_cd_CreateGraphicsPipelines(VkDevice d, VkPipeline
         const VkGraphicsPipelineCreateInfo* in, const VkAllocationCallbacks* a, VkPipeline* out) {
     PFN_vkCreateGraphicsPipelines next =
         (PFN_vkCreateGraphicsPipelines)cd_next("vkCreateGraphicsPipelines");
-    typedef struct { VkPipelineShaderStageCreateInfo st[2]; VkShaderModule vs, fs; } cd_tmp;
+    typedef struct { VkPipelineShaderStageCreateInfo st[3]; VkShaderModule vs, fs, gs; } cd_tmp;
     VkGraphicsPipelineCreateInfo* ci = malloc((n + 1) * sizeof *ci);
     cd_tmp* t = calloc(n + 1, sizeof *t);
     if (!ci || !t) { free(ci); free(t); return VK_ERROR_OUT_OF_HOST_MEMORY; }
@@ -109,45 +126,83 @@ static VkResult VKAPI_CALL wsi_cd_CreateGraphicsPipelines(VkDevice d, VkPipeline
         if (!vs || (ci[i].flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) ||
             (ci[i].pRasterizationState && ci[i].pRasterizationState->rasterizerDiscardEnable))
             continue;
-        uint32_t *vc = NULL, *fc = NULL;
-        size_t vl = 0, fl = 0;
-        int uses = 0;
+        const VkPipelineInputAssemblyStateCreateInfo* ia = ci[i].pInputAssemblyState;
+        const VkPipelineRasterizationStateCreateInfo* rs = ci[i].pRasterizationState;
+        int can_cull = wsi_cd_cull_on && !other && ia &&
+            ia->topology >= VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
+            ia->topology <= VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN &&
+            (!rs || rs->polygonMode == VK_POLYGON_MODE_FILL);
+        uint32_t *clipv = NULL, *cullv = NULL, *fc = NULL, *gc = NULL;
+        size_t vl = 0, ul = 0, fl = 0, gl = 0;
+        int uses_clip = 0, uses_cull = 0;
         pthread_mutex_lock(&cd_mu);
         cd_mod* vm = cd_get(vs->module);
         cd_mod* fm = fs ? cd_get(fs->module) : NULL;
         if (vm && (!fs || fm)) {
             uint64_t used = cd_locations(vm->code, vm->len);
             if (fm) used |= cd_locations(fm->code, fm->len);
-            int base = 30;
+            /* a geometry shader takes fewer inputs: stay at low locations when culling */
+            int base = wsi_cd_cull_on ? 14 : 30;
             while (base >= 0 && (used & ((uint64_t)3 << base))) base--;
-            if (base >= 0)
-                vc = wsi_clip_rewrite(vm->code, vm->len, vs->pName, 0, (uint32_t)base, &vl);
-            uses = vc != NULL;
-            if (vc && !other)
+            if (wsi_cd_clip_on && base >= 0)
+                clipv = wsi_clip_rewrite(vm->code, vm->len, vs->pName, 0, (uint32_t)base, 3, &vl);
+            uses_clip = clipv != NULL;
+            if (clipv && !other)
                 fc = wsi_clip_rewrite(fm ? fm->code : NULL, fm ? fm->len : 0,
-                                      fs ? fs->pName : "main", 1, (uint32_t)base, &fl);
+                                      fs ? fs->pName : "main", 1, (uint32_t)base, 3, &fl);
+            int cbase = base;
+            if (clipv && base >= 0) used |= (uint64_t)3 << base;
+            while (cbase >= 0 && (used & ((uint64_t)3 << cbase))) cbase--;
+            if (wsi_cd_cull_on && cbase >= 0) {
+                cullv = wsi_clip_rewrite(clipv ? clipv : vm->code, clipv ? vl : vm->len,
+                                         vs->pName, 0, (uint32_t)cbase, 4, &ul);
+                uses_cull = cullv != NULL;
+                if (cullv && can_cull)
+                    gc = wsi_fill_build_gs(cullv, ul, vs->pName, FS_CULL, (uint32_t)cbase, &gl);
+            }
         }
         pthread_mutex_unlock(&cd_mu);
-        if (vc && fc) {
-            t[i].vs = cd_make(d, vc, vl, "vert");
-            t[i].fs = cd_make(d, fc, fl, "frag");
-        }
-        free(vc); free(fc);
-        if (!t[i].vs || !t[i].fs) {
-            if (uses) fprintf(stderr, "vulkan_error:: shaderClipDistance: pipeline not emulated\n");
+        int clip_ok = uses_clip && fc, cull_ok = uses_cull && gc;
+        if (uses_clip && !clip_ok)
+            fprintf(stderr, "vulkan_error:: shaderClipDistance: pipeline not emulated\n");
+        if (uses_cull && !cull_ok)
+            fprintf(stderr, "vulkan_error:: shaderCullDistance: pipeline not emulated\n");
+        if ((uses_clip && !clip_ok) || (!clip_ok && !cull_ok)) {
+            free(clipv); free(cullv); free(fc); free(gc);
             continue;
         }
-        t[i].st[0] = *vs;
-        t[i].st[0].module = t[i].vs;
-        if (fs) t[i].st[1] = *fs;
-        else {
-            t[i].st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-            t[i].st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-            t[i].st[1].pName = "main";
+        t[i].vs = cull_ok ? cd_make(d, cullv, ul, "vert") : cd_make(d, clipv, vl, "vert");
+        if (clip_ok) t[i].fs = cd_make(d, fc, fl, "frag");
+        if (cull_ok) t[i].gs = cd_make(d, gc, gl, "geom");
+        free(clipv); free(cullv); free(fc); free(gc);
+        if (!t[i].vs || (clip_ok && !t[i].fs) || (cull_ok && !t[i].gs)) {
+            fprintf(stderr, "vulkan_error:: clip/cull distance: shader module failed\n");
+            continue;
         }
-        t[i].st[1].module = t[i].fs;
+        uint32_t ns = 0;
+        t[i].st[ns] = *vs;
+        t[i].st[ns++].module = t[i].vs;
+        if (cull_ok) {
+            t[i].st[ns] = *vs;
+            t[i].st[ns].pNext = NULL;
+            t[i].st[ns].flags = 0;
+            t[i].st[ns].pSpecializationInfo = NULL;
+            t[i].st[ns].stage = VK_SHADER_STAGE_GEOMETRY_BIT;
+            t[i].st[ns].pName = "main";
+            t[i].st[ns++].module = t[i].gs;
+        }
+        if (fs) {
+            t[i].st[ns] = *fs;
+            if (clip_ok) t[i].st[ns].module = t[i].fs;
+            ns++;
+        } else if (clip_ok) {                        /* depth-only: discard shader */
+            t[i].st[ns].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            t[i].st[ns].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+            t[i].st[ns].pName = "main";
+            t[i].st[ns++].module = t[i].fs;
+        }
         ci[i].pStages = t[i].st;
-        ci[i].stageCount = 2;
+        ci[i].stageCount = ns;
     }
     VkResult r = next(d, cache, n, ci, a, out);
     PFN_vkDestroyShaderModule drop =
@@ -155,6 +210,7 @@ static VkResult VKAPI_CALL wsi_cd_CreateGraphicsPipelines(VkDevice d, VkPipeline
     for (uint32_t i = 0; i < n; i++) {
         if (t[i].vs) drop(d, t[i].vs, NULL);
         if (t[i].fs) drop(d, t[i].fs, NULL);
+        if (t[i].gs) drop(d, t[i].gs, NULL);
     }
     free(t);
     free(ci);

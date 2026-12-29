@@ -374,7 +374,7 @@ driver as the last link.
 | `VK_EXT_direct_mode_display`, `VK_EXT_acquire_drm_display` | One `VkDisplayKHR`, mapped to the first DRM connector. Acquire does not take exclusive ownership |
 | `VK_KHR_synchronization2` | Emulated on Vulkan 1.1 if the driver lacks it (`Extensions/Scripts/vk_synchronization2.h`) |
 | `VK_KHR_dynamic_rendering` | Emulated with render passes and framebuffers if the driver lacks it (`Extensions/Scripts/vk_dynamic_rendering.h`) |
-| `VK_KHR_maintenance4` | Emulated if the driver lacks it (`Extensions/Scripts/vk_maintenance4.h`), `maxBufferSize` is reported as 1 GiB. Not tested yet; `VK_EMU_MAINT4=0` turns it off |
+| `VK_KHR_maintenance4` | Emulated if the driver lacks it (`Extensions/Scripts/vk_maintenance4.h`), `maxBufferSize` is reported as 1 GiB. Memory requirement queries and `maxBufferSize` are tested, the `LocalSizeId` shader rewrite is not; `VK_EMU_MAINT4=0` turns it off |
 | `VK_EXT_depth_clip_enable` | Advertised only, if the driver lacks it: depth clipping stays on even when the app disables it. `VK_EMU_DEPTHCLIP=0` turns it off |
 
 Set `VK_EMU_SYNC2=0` or `VK_EMU_DYNRENDER=0` to turn an emulation off.
@@ -387,8 +387,8 @@ Emulation limits:
 - `dynamic_rendering`: no depth/stencil resolve; suspend/resume becomes
   separate render passes.
 - Emulated functions call the driver directly, so Vulkan layers do not see them.
-- Graphics pipelines, MSAA and secondary command buffers with the emulated
-  dynamic rendering are not covered by tests yet.
+- Graphics pipelines, MSAA 4x resolve and secondary command buffers with the
+  emulated dynamic rendering pass the `dynrender` test.
 
 ### Emulated device features
 
@@ -397,10 +397,21 @@ Each one is used only if the driver lacks the feature.
 | Feature | How | Switch |
 |---|---|---|
 | `fillModeNonSolid` | A generated geometry shader draws the edges or corners (`Extensions/Scripts/vk_fill_mode_non_solid.h`) | On by default, `VK_EMU_FILL=0` turns it off |
-| `logicOp` (partial) | Fixed-function blending (`Extensions/Scripts/vk_logicop.h`) | Off by default, `VK_EMU_LOGICOP=1` turns it on |
+| `logicOp` (partial) | Fixed-function blending (`Extensions/Scripts/vk_logicop.h`) | On by default, `VK_EMU_LOGICOP=0` turns it off |
 | `shaderClipDistance` | SPIR-V rewrite: distances become varyings, the fragment shader discards (`Extensions/Scripts/vk_clip_distance.h`) | On by default, `VK_EMU_CLIP=0` turns it off |
-| `dualSrcBlend` (partial) | SPIR-V rewrite, two draws when one is not enough (`Extensions/Scripts/vk_dual_src_blend.h`) | Off by default, `VK_EMU_DUALSRC=1` turns it on |
+| `dualSrcBlend` (partial) | SPIR-V rewrite, two draws when one is not enough (`Extensions/Scripts/vk_dual_src_blend.h`) | On by default, `VK_EMU_DUALSRC=0` turns it off |
 | `textureCompressionBC` | Compute shaders, see [BCn textures](#bcn-textures) | On when the shaders exist, `VKDT_DISABLE=1` turns it off |
+
+`shaderCullDistance` is emulated with a generated geometry shader that drops a
+triangle when all its vertices are outside (`VK_EMU_CULL=0` turns it off).
+Triangle topologies only; pipelines with their own geometry or tessellation
+stage are not covered. `multiViewport` is advertised by `WSI_D3D11_COMPAT` but
+is not implemented.
+
+Tested on a Mali device by reading back pixels and values: `dualSrcBlend`,
+`logicOp`, `shaderClipDistance`, `shaderCullDistance`, `fillModeNonSolid`,
+emulated dynamic rendering (pipelines, MSAA 4x resolve, secondary command
+buffers) and `maintenance4` (memory requirements and `maxBufferSize`).
 
 `shaderClipDistance` limits:
 

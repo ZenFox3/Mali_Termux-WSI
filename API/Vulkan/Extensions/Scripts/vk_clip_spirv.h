@@ -34,10 +34,13 @@ static uint32_t cd_find(const uint32_t* code, size_t len, uint32_t op, uint32_t 
     return 0;
 }
 
-/* Returns NULL if unsupported or (vertex) if the shader has no ClipDistance.
+/* builtin: 3 = ClipDistance, 4 = CullDistance (vertex only, see vk_fill_spirv.h).
+ * Returns NULL if unsupported or (vertex) if the shader has no such builtin, or
+ * declares CullDistance in gl_PerVertex without ever accessing it.
  * frag: code may be NULL, which builds a discard-only shader (depth-only passes). */
 static uint32_t* wsi_clip_rewrite(const uint32_t* code, size_t len, const char* entry,
-                                  int frag, uint32_t base, size_t* out_len) {
+                                  int frag, uint32_t base, uint32_t builtin,
+                                  size_t* out_len) {
     static const uint32_t stub[] = {             /* empty fragment shader "main" */
         0x07230203, 0x00010000, 0, 5, 0,
         (2u<<16)|17, 1,  (3u<<16)|14, 0, 1,
@@ -77,8 +80,8 @@ static uint32_t* wsi_clip_rewrite(const uint32_t* code, size_t len, const char* 
         for (size_t j = 5; j < len && (code[j] >> 16) && j + (code[j] >> 16) <= len; j += code[j] >> 16) {
             const uint32_t* d = code + j;
             uint32_t op = d[0] & 0xffff, n = d[0] >> 16;
-            if (op == 71 && n > 3 && d[1] == id && d[2] == 11 && d[3] == 3) { var = id; arr = type; }
-            if (op == 72 && n > 4 && d[1] == type && d[3] == 11 && d[4] == 3 &&
+            if (op == 71 && n > 3 && d[1] == id && d[2] == 11 && d[3] == builtin) { var = id; arr = type; }
+            if (op == 72 && n > 4 && d[1] == type && d[3] == 11 && d[4] == builtin &&
                 type < bound && def[type]) { var = id; in_block = 1; member = d[2]; arr = def[type][2 + d[2]]; }
         }
     }
@@ -89,6 +92,16 @@ static uint32_t* wsi_clip_rewrite(const uint32_t* code, size_t len, const char* 
         count = def[at[3]][3];
         if (!count || count > 8) goto fail;
     } else if (!frag) goto fail;
+    if (builtin == 4 && var && in_block) {          /* unused member: no geometry shader */
+        int used = 0;
+        FS_EACH(i) {
+            const uint32_t* in = code + i;
+            uint32_t op = in[0] & 0xffff, wc = in[0] >> 16;
+            if ((op == 65 || op == 66) && wc > 4 && in[3] == var && in[4] < bound &&
+                def[in[4]] && def[in[4]][3] == member) used = 1;
+        }
+        if (!used) goto fail;
+    }
 
 #define NEED(var_, op_, a_, b_, ...) uint32_t var_ = cd_find(code, len, op_, a_, b_); \
     if (!var_) { var_ = next++; FS(&types, op_, var_, __VA_ARGS__); }
@@ -221,7 +234,7 @@ static uint32_t* wsi_clip_rewrite(const uint32_t* code, size_t len, const char* 
     for (size_t i = 5; i < first_fn && (code[i] >> 16); i += code[i] >> 16) {
         const uint32_t* in = code + i;
         uint32_t op = in[0] & 0xffff, wc = in[0] >> 16;
-        if (op == 17 && in[1] == 32) continue;       /* Capability ClipDistance */
+        if (op == 17 && in[1] == builtin + 29) continue;   /* Clip/CullDistance capability */
         if (op == 15) {                              /* keep only our entry point */
             if (in != ep) continue;
             size_t s = b.n;

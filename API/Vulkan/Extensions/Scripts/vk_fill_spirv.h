@@ -38,9 +38,15 @@ typedef struct {
 
 #define FS_EACH(i) for (size_t i = 5; i < len && (code[i] >> 16) && i + (code[i] >> 16) <= len; i += code[i] >> 16)
 
-/* NULL if the vertex shader can't be handled. Caller frees. points: 0 = lines. */
+enum { FS_LINES, FS_POINTS, FS_CULL };
+
+/* NULL if the vertex shader can't be handled. Caller frees.
+ * FS_CULL draws the triangle unless, for some i, all three vertices have a negative
+ * value in component i of the two vec4 outputs at Location cull_base, cull_base+1. */
 static uint32_t* wsi_fill_build_gs(const uint32_t* code, size_t len, const char* entry,
-                                   int points, size_t* out_len) {
+                                   int mode, uint32_t cull_base, size_t* out_len) {
+    const int points = mode == FS_POINTS, cull = mode == FS_CULL;
+    int cv[2] = { -1, -1 };                              /* index in v[] of the cull varyings */
     if (len < 5 || code[0] != 0x07230203) return NULL;
     uint32_t bound = code[3];
     if (!bound || bound > (1u << 22)) return NULL;
@@ -88,17 +94,25 @@ static uint32_t* wsi_fill_build_gs(const uint32_t* code, size_t len, const char*
             if (builtin > 0) continue;                   /* PointSize, ClipDistance, ... */
             if (builtin == 0) have_pos = 1;
             if (block) {
-                if (x.member < 0) continue;
+                if (x.member < 0) {                      /* user block: would be lost */
+                    if (cull) goto fail;
+                    continue;
+                }
                 const uint32_t* st = def[x.type];
                 if (!st || (st[0] & 0xffff) != 30) goto fail;
                 x.mtype = st[2 + x.member];
                 have_pos = 1;
             }
             if (nv == FS_MAXV) goto fail;
+            if (cull) FS_EACH(i) {
+                const uint32_t* in = code + i;
+                if ((in[0] & 0xffff) == 71 && (in[0] >> 16) > 3 && in[1] == id && in[2] == 30 &&
+                    in[3] - cull_base < 2) cv[in[3] - cull_base] = nv;
+            }
             v[nv++] = x;
         }
     }
-    if (!have_pos) goto fail;
+    if (!have_pos || (cull && (cv[0] < 0 || cv[1] < 0))) goto fail;
     for (uint32_t i = 1; i < bound; i++) {
         const uint32_t* t = def[i];
         if (t && (t[0] & 0xffff) == 33 && (t[0] >> 16) == 3 && t[2] == tvoid) tfn = i;
@@ -130,8 +144,8 @@ static uint32_t* wsi_fill_build_gs(const uint32_t* code, size_t len, const char*
     if (!b.bad) b.w[at] = ((uint32_t)(b.n - at) << 16) | 15;
     FS(&b, 16, fmain, 22);                               /* Triangles */
     FS(&b, 16, fmain, 0, 1);                             /* Invocations 1 */
-    FS(&b, 16, fmain, points ? 27u : 28u);               /* OutputPoints / OutputLineStrip */
-    FS(&b, 16, fmain, 26, points ? 3u : 4u);             /* OutputVertices */
+    FS(&b, 16, fmain, cull ? 29u : points ? 27u : 28u);  /* TriangleStrip / Points / LineStrip */
+    FS(&b, 16, fmain, 26, points || cull ? 3u : 4u);     /* OutputVertices */
 
     FS_EACH(i) {                                         /* annotations */
         const uint32_t* in = code + i;
@@ -170,6 +184,17 @@ static uint32_t* wsi_fill_build_gs(const uint32_t* code, size_t len, const char*
     if (add_fn) FS(&b, 33, tfn, tvoid);
     if (add_int) FS(&b, 21, tint, 32, 1);
     for (uint32_t i = 0; i < 4; i++) FS(&b, 43, tint, cst[i], i);
+    uint32_t tbool = 0, tfloat = 0, fzero = 0;
+    if (cull) {
+        uint32_t vec = v[cv[0]].type;
+        if (vec < bound && def[vec] && (def[vec][0] & 0xffff) == 23) tfloat = def[vec][2];
+        for (uint32_t i = 1; i < bound; i++)
+            if (def[i] && (def[i][0] & 0xffff) == 20) tbool = i;
+        if (!tfloat) { free(def); free(b.w); return NULL; }
+        if (!tbool) { tbool = next++; FS(&b, 20, tbool); }
+        fzero = next++;
+        FS(&b, 43, tfloat, fzero, 0);
+    }
     for (int i = 0; i < nv; i++) {
         uint32_t arr = next++, parr = next++;
         v[i].in_ptr = next++;
@@ -193,8 +218,36 @@ static uint32_t* wsi_fill_build_gs(const uint32_t* code, size_t len, const char*
 
     FS(&b, 54, tvoid, fmain, 0, tfn);
     FS(&b, 248, label);
+    if (cull) {
+        uint32_t lt[3][8], any = 0;
+        for (uint32_t k = 0; k < 3; k++)
+            for (int j = 0; j < 2; j++) {
+                uint32_t src = next++, val = next++;
+                FS(&b, 65, v[cv[j]].in_ptr, src, v[cv[j]].in, cst[k]);
+                FS(&b, 61, v[cv[j]].type, val, src);
+                for (uint32_t c = 0; c < 4; c++) {
+                    uint32_t x = next++;
+                    lt[k][j * 4 + c] = next++;
+                    FS(&b, 81, tfloat, x, val, c);
+                    FS(&b, 184, tbool, lt[k][j * 4 + c], x, fzero);      /* FOrdLessThan */
+                }
+            }
+        for (int c = 0; c < 8; c++) {                    /* all three vertices outside */
+            uint32_t two = next++, all = next++;
+            FS(&b, 167, tbool, two, lt[0][c], lt[1][c]);                 /* LogicalAnd */
+            FS(&b, 167, tbool, all, two, lt[2][c]);
+            if (any) { uint32_t o = next++; FS(&b, 166, tbool, o, any, all); any = o; }
+            else any = all;
+        }
+        uint32_t drop = next++, keep = next++;
+        FS(&b, 247, keep, 0);                            /* SelectionMerge */
+        FS(&b, 250, any, drop, keep);                    /* BranchConditional */
+        FS(&b, 248, drop);
+        fs_put(&b, (1u << 16) | 253);                    /* Return: nothing emitted */
+        FS(&b, 248, keep);
+    }
     static const int order[4] = { 0, 1, 2, 0 };
-    for (int e = 0; e < (points ? 3 : 4); e++) {
+    for (int e = 0; e < (points || cull ? 3 : 4); e++) {
         for (int i = 0; i < nv; i++) {
             uint32_t t = v[i].member < 0 ? v[i].type : v[i].mtype;
             uint32_t src = next++, val = next++, dst = v[i].id;

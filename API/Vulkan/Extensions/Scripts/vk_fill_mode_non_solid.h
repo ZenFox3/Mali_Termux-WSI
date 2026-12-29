@@ -68,7 +68,7 @@ static VkShaderModule fm_make_gs(VkDevice d, VkShaderModule vs, const char* entr
     size_t len = 0;
     pthread_mutex_lock(&fm_mu);
     for (fm_mod* m = fm_mods; m; m = m->next)
-        if (m->h == vs) { gs = wsi_fill_build_gs(m->code, m->len, entry, points, &len); break; }
+        if (m->h == vs) { gs = wsi_fill_build_gs(m->code, m->len, entry, points ? FS_POINTS : FS_LINES, 0, &len); break; }
     pthread_mutex_unlock(&fm_mu);
     if (!gs) return VK_NULL_HANDLE;
     const char* dump = getenv("VK_EMU_FILL_DUMP");

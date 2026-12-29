@@ -339,13 +339,12 @@ static int wsi_d3d11_compat(void) {
 /* D3D11/DXVK requires several optional Vulkan features that Mali does not
  * expose.  fillModeNonSolid, shaderClipDistance and dualSrcBlend are now
  * advertised by their own emulation layers (clip/fill enabled by default,
- * dualSrcBlend opt-in via VK_EMU_DUALSRC=1).  Only the remaining features
+ * dualSrcBlend too, VK_EMU_DUALSRC=0 turns it off).  Only the remaining features
  * D3D11 probing asks for are advertised here; wsi_clamp_features removes any
  * unsupported ones before vkCreateDevice, and WSI_STRIP_CLIP strips emitted
  * Clip/CullDistance variables when needed. */
 static void wsi_forge_d3d11_core_features(VkPhysicalDeviceFeatures* f) {
     if (!wsi_d3d11_compat()) return;
-    f->shaderCullDistance = VK_TRUE;
     f->multiViewport = VK_TRUE;
 }
 
@@ -2928,6 +2927,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceFeatures(VkPhysicalDevice pd, VkPhys
     if (wsi_lo_can(pd)) f->logicOp = VK_TRUE;
     if (wsi_ds_can(pd)) f->dualSrcBlend = VK_TRUE;
     if (wsi_cd_can(pd)) f->shaderClipDistance = VK_TRUE;
+    if (wsi_cull_can(pd)) f->shaderCullDistance = VK_TRUE;
     wsi_forge_d3d11_core_features(f);
 }
 
@@ -4893,7 +4893,29 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
         for (const VkBaseInStructure* p = (const void*)ci->pNext; p; p = p->pNext)
             if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 &&
                 ((const VkPhysicalDeviceFeatures2*)p)->features.shaderClipDistance) want = 1;
-        if (want && wsi_cd_can(pd)) wsi_cd_on = 1;
+        if (want && wsi_cd_can(pd)) wsi_cd_on = wsi_cd_clip_on = 1;
+    }
+
+    /* emulated shaderCullDistance: needs geometryShader on the device */
+    {
+        int want = ci->pEnabledFeatures && ci->pEnabledFeatures->shaderCullDistance;
+        for (const VkBaseInStructure* p = (const void*)ci->pNext; p; p = p->pNext)
+            if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 &&
+                ((const VkPhysicalDeviceFeatures2*)p)->features.shaderCullDistance) want = 1;
+        if (want && wsi_cull_can(pd)) {
+            wsi_cd_on = wsi_cd_cull_on = 1;
+            if (c2.pEnabledFeatures) {
+                if (c2.pEnabledFeatures != &f1) f1 = *c2.pEnabledFeatures;
+                f1.geometryShader = VK_TRUE;
+                f1.shaderCullDistance = VK_FALSE;
+                c2.pEnabledFeatures = &f1;
+            } else if (head && head->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+                if (c2.pNext != &f2) f2 = *(const VkPhysicalDeviceFeatures2*)c2.pNext;
+                f2.features.geometryShader = VK_TRUE;
+                f2.features.shaderCullDistance = VK_FALSE;
+                c2.pNext = &f2;
+            }
+        }
     }
 
 #ifndef WSI_NO_BC
@@ -5041,6 +5063,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceFeatures2(VkPhysicalDevice pd,
     if (wsi_lo_can(pd)) f->features.logicOp = VK_TRUE;
     if (wsi_ds_can(pd)) f->features.dualSrcBlend = VK_TRUE;
     if (wsi_cd_can(pd)) f->features.shaderClipDistance = VK_TRUE;
+    if (wsi_cull_can(pd)) f->features.shaderCullDistance = VK_TRUE;
     if (wsi_zc_can(pd))
         for (VkBaseOutStructure* p = (VkBaseOutStructure*)f->pNext; p; p = p->pNext)
             if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT)

@@ -1,4 +1,4 @@
-/* dualSrcBlend emulation. Opt-in: VK_EMU_DUALSRC=1. Active only if the driver
+/* dualSrcBlend emulation. On by default, VK_EMU_DUALSRC=0 turns it off. Active only if the driver
  * lacks the feature AND the app enables it.
  * One pass (exact) when the destination factor is ZERO or ONE, or the source
  * factor is ZERO. Otherwise every draw runs twice: dst *= Fd, then dst op= src0*Fs.
@@ -24,11 +24,7 @@ static pthread_mutex_t ds_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static int wsi_ds_can(VkPhysicalDevice pd) {
     const char* e = getenv("VK_EMU_DUALSRC");
-    int on = e && e[0] == '1';
-    /* D3D11 feature level 10_1 requires dualSrcBlend; enable the emulation
-     * with WSI_D3D11_COMPAT unless the user explicitly sets VK_EMU_DUALSRC=0. */
-    if (!on && !(e && e[0] == '0') && wsi_d3d11_compat()) on = 1;
-    if (!on) return 0;
+    if (e && e[0] == '0') return 0;
     PFN_vkGetPhysicalDeviceFeatures get = (PFN_vkGetPhysicalDeviceFeatures)
         g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFeatures");
     VkPhysicalDeviceFeatures f = {0};
