@@ -2593,6 +2593,7 @@ static wsi_drm_ids_fn wsi_drm_ids_sym(void) {
 #include "../Extensions/Scripts/vk_synchronization2.h"
 #include "../Extensions/Scripts/vk_maintenance4.h"
 #include "../Extensions/Scripts/vk_dynamic_rendering.h"
+#include "../Extensions/Scripts/vk_multi_viewport.h"
 #include "../Extensions/Scripts/vk_clip_distance.h"
 #include "../Extensions/Scripts/vk_fill_mode_non_solid.h"
 #include "../Extensions/Scripts/vk_logicop.h"
@@ -2704,7 +2705,7 @@ static VkResult VKAPI_CALL wsi_EnumerateDeviceExtensionProperties(VkPhysicalDevi
     if (!rl) return VK_ERROR_OUT_OF_HOST_MEMORY;
     r = real(pd, NULL, &nr, rl);
     if (!r) {
-        VkExtensionProperties adv[WSI_N(wsi_adv_dev) + 5];
+        VkExtensionProperties adv[WSI_N(wsi_adv_dev) + 6];
         size_t na = WSI_N(wsi_adv_dev);
         memcpy(adv, wsi_adv_dev, sizeof wsi_adv_dev);
         if (wsi_drm_ids_sym()) {
@@ -2727,6 +2728,10 @@ static VkResult VKAPI_CALL wsi_EnumerateDeviceExtensionProperties(VkPhysicalDevi
         if (wsi_m4_can(pd)) {
             VkExtensionProperties m4 = { "VK_KHR_maintenance4", 2 };
             adv[na++] = m4;
+        }
+        if (wsi_mv_can(pd) && !wsi_is_adv(rl, nr, MV_EXT)) {
+            VkExtensionProperties mv = { MV_EXT, 1 };
+            adv[na++] = mv;
         }
         r = wsi_merge_exts(rl, nr, adv, na, n, out);
     }
@@ -2928,6 +2933,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceFeatures(VkPhysicalDevice pd, VkPhys
     if (wsi_ds_can(pd)) f->dualSrcBlend = VK_TRUE;
     if (wsi_cd_can(pd)) f->shaderClipDistance = VK_TRUE;
     if (wsi_cull_can(pd)) f->shaderCullDistance = VK_TRUE;
+    if (wsi_mv_can(pd)) f->multiViewport = VK_TRUE;
     wsi_forge_d3d11_core_features(f);
 }
 
@@ -4774,6 +4780,10 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
             wsi_m4_on = 1;
             continue;
         }
+        if (!strcmp(name, MV_EXT) && wsi_mv_can(pd) && !wsi_is_adv(dx, nd, name)) {
+            wsi_mv_on = 1;
+            continue;
+        }
         if (!strcmp(name, "VK_EXT_depth_clip_enable") && wsi_zc_can(pd)) {
             fprintf(stderr, "vulkan_warning:: VK_EXT_depth_clip_enable is faked: depth clipping stays on\n");
             continue;
@@ -4894,6 +4904,15 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
             if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 &&
                 ((const VkPhysicalDeviceFeatures2*)p)->features.shaderClipDistance) want = 1;
         if (want && wsi_cd_can(pd)) wsi_cd_on = wsi_cd_clip_on = 1;
+    }
+
+    /* emulated multiViewport: wsi_clamp_features hides it from the driver */
+    {
+        int want = ci->pEnabledFeatures && ci->pEnabledFeatures->multiViewport;
+        for (const VkBaseInStructure* p = (const void*)ci->pNext; p; p = p->pNext)
+            if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 &&
+                ((const VkPhysicalDeviceFeatures2*)p)->features.multiViewport) want = 1;
+        if (want && wsi_mv_can(pd)) wsi_mv_on = 1;
     }
 
     /* emulated shaderCullDistance: needs geometryShader on the device */
@@ -5064,6 +5083,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceFeatures2(VkPhysicalDevice pd,
     if (wsi_ds_can(pd)) f->features.dualSrcBlend = VK_TRUE;
     if (wsi_cd_can(pd)) f->features.shaderClipDistance = VK_TRUE;
     if (wsi_cull_can(pd)) f->features.shaderCullDistance = VK_TRUE;
+    if (wsi_mv_can(pd)) f->features.multiViewport = VK_TRUE;
     if (wsi_zc_can(pd))
         for (VkBaseOutStructure* p = (VkBaseOutStructure*)f->pNext; p; p = p->pNext)
             if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT)
@@ -5126,6 +5146,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceProperties2(VkPhysicalDevice pd,
     if (!real) return;
     real(pd, p);
     wsi_cd_limits(pd, &p->properties.limits);
+    wsi_mv_limits(pd, &p->properties.limits);
     wsi_ds_limits(pd, &p->properties.limits);
     if (wsi_m4_can(pd))
         for (VkBaseOutStructure* q = (VkBaseOutStructure*)p->pNext; q; q = q->pNext)
@@ -5150,6 +5171,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceProperties(VkPhysicalDevice pd,
     if (!real) return;
     real(pd, p);
     wsi_cd_limits(pd, &p->limits);
+    wsi_mv_limits(pd, &p->limits);
     wsi_ds_limits(pd, &p->limits);
 }
 
@@ -5337,6 +5359,7 @@ static PFN_vkVoidFunction wsi_after_spv_lookup(VkDevice d, const char* n) {
     if (!f) f = wsi_lo_lookup(n);
     if (!f) f = wsi_fm_lookup(n);
     if (!f) f = wsi_cd_lookup(n);
+    if (!f) f = wsi_mv_lookup(n);
     if (!f) f = wsi_dr_lookup(n);
     if (!f) f = wsi_bc_lookup(n);
     if (!f) f = wsi_s2_lookup(n);
@@ -5960,6 +5983,7 @@ static PFN_vkVoidFunction VKAPI_CALL wsi_core_gipa(VkInstance i, const char* n) 
     if (!f) f = wsi_lo_lookup(n);
     if (!f) f = wsi_fm_lookup(n);
     if (!f) f = wsi_cd_lookup(n);
+    if (!f) f = wsi_mv_lookup(n);
     if (!f) f = wsi_dr_lookup(n);
     if (!f) f = wsi_bc_lookup(n);
     if (!f) f = wsi_s2_lookup(n);
@@ -5996,6 +6020,7 @@ static PFN_vkVoidFunction VKAPI_CALL wsi_core_gdpa(VkDevice d, const char* n) {
     if (!f) f = wsi_lo_lookup(n);
     if (!f) f = wsi_fm_lookup(n);
     if (!f) f = wsi_cd_lookup(n);
+    if (!f) f = wsi_mv_lookup(n);
     if (!f) f = wsi_dr_lookup(n);
     if (!f) f = wsi_bc_lookup(n);
     if (!f) f = wsi_s2_lookup(n);
@@ -6066,6 +6091,7 @@ static PFN_vkVoidFunction VKAPI_CALL wsi_gipa(VkInstance i, const char* n) {
     if (!own) own = wsi_lo_lookup(n);
     if (!own) own = wsi_fm_lookup(n);
     if (!own) own = wsi_cd_lookup(n);
+    if (!own) own = wsi_mv_lookup(n);
     if (!own) own = wsi_dr_lookup(n);
     if (!own) own = wsi_bc_lookup(n);   /* before layers: BC hooks sit above the layer chain */
     if (!own) own = wsi_s2_lookup(n);
@@ -6084,6 +6110,7 @@ static PFN_vkVoidFunction VKAPI_CALL wsi_gdpa(VkDevice d, const char* n) {
     { PFN_vkVoidFunction b = wsi_lo_lookup(n); if (b) return b; }
     { PFN_vkVoidFunction b = wsi_fm_lookup(n); if (b) return b; }
     { PFN_vkVoidFunction b = wsi_cd_lookup(n); if (b) return b; }
+    { PFN_vkVoidFunction b = wsi_mv_lookup(n); if (b) return b; }
     { PFN_vkVoidFunction b = wsi_dr_lookup(n); if (b) return b; }
     { PFN_vkVoidFunction b = wsi_bc_lookup(n); if (b) return b; }   /* BC hooks sit above the layers */
     { PFN_vkVoidFunction b = wsi_s2_lookup(n); if (b) return b; }
