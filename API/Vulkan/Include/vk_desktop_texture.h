@@ -1515,6 +1515,16 @@ int main(int argc, char** argv) {
 
 #include <vulkan/vulkan.h>
 #include <pthread.h>
+#include <time.h>
+
+// SPIR-V linked into the library. The makefile generates vk_bc_spv.h from the shaders;
+// the table ends with a null entry.
+struct VkdtSpv { const char* name; const uint32_t* code; size_t bytes; };
+#ifdef VKDT_EMBEDDED_SPV
+#include "vk_bc_spv.h"
+#else
+static const VkdtSpv vkdt_spv_table[] = { { nullptr, nullptr, 0 } };
+#endif
 
 #ifndef VKDT_SETS_PER_POOL
 #define VKDT_SETS_PER_POOL 64
@@ -1827,6 +1837,57 @@ inline VkResult vkdt_set_shader(VkdtDevice* d, DtFormat f, bool encoder, const u
     return VK_SUCCESS;
 }
 
+// VKDT_SHADER_DIR makes the shaders come from files instead (to try modified ones).
+inline const char* vkdt_override_dir() {
+    const char* e = std::getenv("VKDT_SHADER_DIR");
+    return (e && *e) ? e : nullptr;
+}
+
+inline const VkdtSpv* vkdt_embedded(const char* name) {
+    for (const VkdtSpv* s = vkdt_spv_table; s->name; s++)
+        if (!std::strcmp(s->name, name)) return s;
+    return nullptr;
+}
+
+inline bool vkdt_has_shader(DtFormat f, const char* suffix) {
+    char name[64], path[1024];
+    std::snprintf(name, sizeof name, "%s%s", dtFormatName(f), suffix);
+    const char* dir = vkdt_override_dir();
+    if (!dir) return vkdt_embedded(name) != nullptr;
+    std::snprintf(path, sizeof path, "%s/%s.spv", dir, name);
+    FILE* fp = std::fopen(path, "rb");
+    if (fp) std::fclose(fp);
+    return fp != nullptr;
+}
+
+// The pipeline of a format, created on first use. VK_NULL_HANDLE if there is no shader.
+inline VkPipeline vkdt_pipeline(VkdtDevice* d, DtFormat f, bool encoder) {
+    VkdtLock g(&d->lock);
+    VkPipeline& slot = d->pipe[f][encoder ? 1 : 0];
+    if (slot) return slot;
+    char name[64], path[1024];
+    std::snprintf(name, sizeof name, "%s%s", dtFormatName(f),
+                  encoder ? "_enc" : vkdt_uses_astc(f) ? "_astc" : "_dec");
+    const char* dir = vkdt_override_dir();
+    if (!dir) {
+        const VkdtSpv* s = vkdt_embedded(name);
+        if (s) vkdt_set_shader(d, f, encoder, s->code, s->bytes);
+        return slot;
+    }
+    std::snprintf(path, sizeof path, "%s/%s.spv", dir, name);
+    FILE* fp = std::fopen(path, "rb");
+    if (!fp) return slot;
+    std::fseek(fp, 0, SEEK_END);
+    long sz = std::ftell(fp);
+    std::fseek(fp, 0, SEEK_SET);
+    uint32_t* buf = sz > 0 ? (uint32_t*)malloc((size_t(sz) + 3) & ~size_t(3)) : nullptr;
+    if (buf && std::fread(buf, 1, size_t(sz), fp) == size_t(sz))
+        vkdt_set_shader(d, f, encoder, buf, size_t(sz));
+    free(buf);
+    std::fclose(fp);
+    return slot;
+}
+
 // Loads <dir>/<name>_dec.spv and <dir>/<name>_enc.spv for every format. Returns how many were loaded.
 inline int vkdt_load_spirv_dir(VkdtDevice* d, const char* dir) {
     int loaded = 0;
@@ -2114,7 +2175,7 @@ inline bool vkdt_run(VkdtDevice* d, VkCommandBuffer cmd, VkImage image, VkImageL
         im = *t;
     }
     if (std::getenv("VKDT_SKIP_DECODE")) return true;
-    VkPipeline pipe = d->pipe[im.dt][encoder ? 1 : 0];
+    VkPipeline pipe = vkdt_pipeline(d, im.dt, encoder);
     if (!pipe) {
         std::fprintf(stderr, "[vkdt] no %s shader loaded for %s\n", encoder ? "encoder" : "decoder", dtFormatName(im.dt));
         return true;
@@ -2238,11 +2299,6 @@ static VkdtDevice*      g_vkdt = nullptr;
 static volatile int     g_vkdt_refs = 0;
 static volatile int g_vkdt_cmds_used = 0;
 
-static const char* vkdtc_shader_dir() {
-    const char* e = std::getenv("VKDT_SHADER_DIR");
-    return (e && *e) ? e : VKDT_DEFAULT_SHADER_DIR;
-}
-
 static bool vkdtc_cpu_supported_dt(DtFormat dt) {
     return dt == DT_BC1 || dt == DT_BC2 || dt == DT_BC3;
 }
@@ -2330,15 +2386,12 @@ int vkdtc_available(void) {
     const char* off = std::getenv("VKDT_DISABLE");
     if (off && *off && *off != '0') return cached = 0;
     for (int f = 0; f < DT_FORMAT_COUNT; f++) {
-        char p[1024];
-        std::snprintf(p, sizeof p, "%s/%s_dec.spv", vkdtc_shader_dir(), dtFormatName((DtFormat)f));
-        FILE* fp = std::fopen(p, "rb");
-        if (!fp) {
+        if (!vkdt_has_shader((DtFormat)f, "_dec")) {
             if (std::getenv("VULKAN_DEBUG"))
-                std::fprintf(stderr, "[vkdt] BC emulation disabled: missing %s\n", p);
+                std::fprintf(stderr, "[vkdt] BC emulation disabled: no %s_dec shader\n",
+                             dtFormatName((DtFormat)f));
             return cached = 0;
         }
-        std::fclose(fp);
     }
     return cached = 1;
 }
@@ -2356,10 +2409,7 @@ void vkdtc_set_caps(int ldr, int hdr) {
     const char* e = std::getenv("VKDT_ASTC");
     if (e && *e == '0') ldr = 0;
     for (int f = 0; ldr && f < DT_FORMAT_COUNT; f++) {
-        char p[1024];
-        std::snprintf(p, sizeof p, "%s/%s_astc.spv", vkdtc_shader_dir(), dtFormatName((DtFormat)f));
-        FILE* fp = std::fopen(p, "rb");
-        if (fp) std::fclose(fp); else ldr = 0;
+        if (!vkdt_has_shader((DtFormat)f, "_astc")) ldr = 0;
     }
     vkdt_astc_ldr = ldr;
     vkdt_astc_hdr = ldr && hdr;
@@ -2372,11 +2422,15 @@ VkResult vkdtc_device_create(VkDevice dev, PFN_vkGetDeviceProcAddr gdpa) {
         g_vkdt_refs++;
         return VK_SUCCESS;
     }
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     VkResult r = vkdt_device_create(&g_vkdt, dev, gdpa);
     if (r != VK_SUCCESS) { g_vkdt = nullptr; return r; }
-    int n = vkdt_load_spirv_dir(g_vkdt, vkdtc_shader_dir());
+    clock_gettime(CLOCK_MONOTONIC, &t1);
     if (std::getenv("VULKAN_DEBUG"))
-        std::fprintf(stderr, "[vkdt] BC emulation active, %d shaders loaded from %s\n", n, vkdtc_shader_dir());
+        std::fprintf(stderr, "[vkdt] BC emulation ready in %.2f ms, shaders: %s\n",
+                     (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6,
+                     vkdt_override_dir() ? vkdt_override_dir() : "built in");
     g_vkdt_refs = 1;
     return VK_SUCCESS;
 }

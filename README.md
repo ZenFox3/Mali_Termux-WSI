@@ -476,8 +476,11 @@ BC images are created in a format that Mali can sample, and
 | BC6H | ASTC 4x4 HDR (needs ASTC HDR) | RGBA16F |
 
 With ASTC, one shader decodes the BC block and encodes the ASTC block into a
-buffer, which is then copied to the image. The `*_astc.spv` files must all
-exist, otherwise the RGBA path is used.
+buffer, which is then copied to the image.
+
+The shaders are built into `libvulkan.so` (the build needs `glslc`); the `.spv`
+files stay in `API/Vulkan/bc_shaders`, and `VKDT_SHADER_DIR` loads them from a
+folder instead. A pipeline is created when its format is first used.
 
 Limitations:
 

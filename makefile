@@ -33,7 +33,6 @@ VK_BC_SRC    := $(VK_DIR)/Scripts/vkdt_impl.cpp
 VK_BC_OBJ    := $(BUILD)/vk/vkdt_impl.o
 VK_BC_HDRS   := $(VK_DIR)/Include/vk_astc_glsl.h $(VK_DIR)/Include/vk_desktop_texture.h $(VK_DIR)/Include/vk_desktop_texture_c.h
 VK_BC_DIR    ?= $(abspath $(VK_DIR)/bc_shaders)
-VK_BC_DEFS   := -DVKDT_DEFAULT_SHADER_DIR='"$(VK_BC_DIR)"'
 VK_CXXFLAGS  := -std=c++17 -fvisibility=hidden -fno-exceptions -fno-rtti -I$(VK_DIR)/Include -Wno-unused-function
 GLSLC        ?= glslc
 VK_BC_NAMES  := bc1 bc2 bc3 bc4 bc5 bc7 bc6h_uf16 bc6h_sf16
@@ -256,9 +255,31 @@ vginfo: $(VG_INFO)
 vgtest: $(VG_TEST)
 protocols: $(EGL_GEN_H) $(EGL_GEN_C)
 
-$(VK_BC_OBJ): $(VK_BC_SRC) $(VK_BC_HDRS)
+# SPIR-V as a header, so the library needs no shader files. Without glslc nothing is
+# embedded and BCn emulation only works with VKDT_SHADER_DIR.
+VK_BC_SPV_H := $(BUILD)/vk/vk_bc_spv.h
+ifneq ($(shell command -v $(GLSLC) 2>/dev/null),)
+VK_BC_EMBED := $(VK_BC_SPV)
+else
+VK_BC_EMBED :=
+endif
+
+$(VK_BC_SPV_H): $(VK_BC_EMBED)
 	@mkdir -p $(@D)
-	$(CXX) $(CXXFLAGS) $(VK_CXXFLAGS) $(VK_BC_DEFS) -c $< -o $@
+	@{ for f in $^; do n=$$(basename $$f .spv); \
+	     echo "static const uint32_t vkdt_spv_$$n[] = {"; \
+	     od -An -v -tx4 $$f | sed 's/[0-9a-f]\{8\}/0x&,/g'; echo "};"; \
+	   done; \
+	   echo "static const VkdtSpv vkdt_spv_table[] = {"; \
+	   for f in $^; do n=$$(basename $$f .spv); \
+	     echo "  { \"$$n\", vkdt_spv_$$n, sizeof vkdt_spv_$$n },"; \
+	   done; \
+	   echo "  { nullptr, nullptr, 0 } };"; } > $@.tmp && mv $@.tmp $@
+	@echo "embedded $(words $^) BCn shaders$(if $^,, (glslc not found))"
+
+$(VK_BC_OBJ): $(VK_BC_SRC) $(VK_BC_HDRS) $(VK_BC_SPV_H)
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(VK_CXXFLAGS) -DVKDT_EMBEDDED_SPV -I$(BUILD)/vk -c $< -o $@
 
 $(VK_OUT): $(VK_SRC) $(VK_DEPS) $(VK_WL_SRC) $(VK_WL_HDR) $(VK_BC_OBJ)
 	@mkdir -p $(BUILD)
@@ -270,8 +291,6 @@ $(VK_OUT): $(VK_SRC) $(VK_DEPS) $(VK_WL_SRC) $(VK_WL_HDR) $(VK_BC_OBJ)
 		echo "error: $@ pulls in the C++ runtime (std::string/map/mutex/new in vkdt code?)"; \
 		$(NM) -D --undefined-only $@ | grep -E ' (_Z|__cxa_|__gxx_)' | grep -v '@LIBC'; rm -f $@; exit 1; fi
 	cp $(VK_OUT) $(BUILD)/libvulkan.so
-	@ls $(VK_BC_DIR)/*_dec.spv >/dev/null 2>&1 || \
-		echo "note: BCn emulation stays off until the shaders exist: make bcshaders"
 
 $(BUILD)/vkdt_dump: $(VK_DIR)/Include/vk_desktop_texture.h $(VK_DIR)/Include/vk_astc_glsl.h
 	@mkdir -p $(@D)
