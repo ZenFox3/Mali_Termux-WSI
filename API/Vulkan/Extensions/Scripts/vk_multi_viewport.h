@@ -1,4 +1,4 @@
-/* multiViewport emulation, step 1. Opt-in: VK_EMU_MULTIVIEWPORT=1.
+/* multiViewport emulation, step 1. On by default, VK_EMU_MULTIVIEWPORT=0 turns it off.
  * The driver has one viewport, so a pipeline with N viewports becomes N pipelines.
  * Variant i keeps only the vertices whose gl_ViewportIndex is i, and every draw
  * runs once per variant with viewport and scissor i.
@@ -24,7 +24,7 @@ static pthread_mutex_t mv_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static int wsi_mv_can(VkPhysicalDevice pd) {
     const char* e = getenv("VK_EMU_MULTIVIEWPORT");
-    if (!e || e[0] != '1') return 0;
+    if (e && e[0] == '0') return 0;
     PFN_vkGetPhysicalDeviceFeatures get = (PFN_vkGetPhysicalDeviceFeatures)
         g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFeatures");
     VkPhysicalDeviceFeatures f = {0};

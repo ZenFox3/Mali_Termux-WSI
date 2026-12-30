@@ -409,7 +409,7 @@ Each one is used only if the driver lacks the feature.
 `shaderCullDistance` is emulated with a generated geometry shader that drops a
 triangle when all its vertices are outside (`VK_EMU_CULL=0` turns it off).
 Triangle topologies only; pipelines with their own geometry or tessellation
-stage are not covered. `multiViewport` is emulated only with `VK_EMU_MULTIVIEWPORT=1` (16 viewports,
+stage are not covered. `multiViewport` is emulated by default (`VK_EMU_MULTIVIEWPORT=0` turns it off; 16 viewports,
 index written by the vertex shader, tested on a Mali device; geometry shader
 pipelines are not covered yet).
 
