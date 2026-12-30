@@ -400,6 +400,7 @@ Each one is used only if the driver lacks the feature.
 | `logicOp` (partial) | Fixed-function blending (`Extensions/Scripts/vk_logicop.h`) | On by default, `VK_EMU_LOGICOP=0` turns it off |
 | `shaderClipDistance` | SPIR-V rewrite: distances become varyings, the fragment shader discards (`Extensions/Scripts/vk_clip_distance.h`) | On by default, `VK_EMU_CLIP=0` turns it off |
 | `dualSrcBlend` (partial) | SPIR-V rewrite, two draws when one is not enough (`Extensions/Scripts/vk_dual_src_blend.h`) | On by default, `VK_EMU_DUALSRC=0` turns it off |
+| `shaderTessellationAndGeometryPointSize` (partial) | SPIR-V rewrite: tessellation/geometry `PointSize` is ignored, points stay 1.0 (`Extensions/Scripts/vk_tg_point_size.h`) | On by default, `VK_EMU_TGPOINTSIZE=0` turns it off |
 | `textureCompressionBC` | Compute shaders, see [BCn textures](#bcn-textures) | On when the shaders exist, `VKDT_DISABLE=1` turns it off |
 
 `shaderCullDistance` is emulated with a generated geometry shader that drops a
@@ -413,6 +414,26 @@ Tested on a Mali device by reading back pixels and values: `dualSrcBlend`,
 `logicOp`, `shaderClipDistance`, `shaderCullDistance`, `fillModeNonSolid`,
 emulated dynamic rendering (pipelines, MSAA 4x resolve, secondary command
 buffers) and `maintenance4` (memory requirements and `maxBufferSize`).
+
+`shaderTessellationAndGeometryPointSize` (partial) was tested on a Mali device
+with offscreen pipelines (geometry, tessellation, both together), reading back
+pixels and checking the rewritten modules with `spirv-val`:
+
+- Points are 1 pixel and redirected `PointSize` reads return 1.0.
+- A write of a value other than 1.0 prints a warning with `VULKAN_DEBUG=1`,
+  a write of 1.0 does not.
+- Loading a whole `gl_PerVertex` in a geometry shader (hand-edited SPIR-V) is
+  not redirected: the pipeline still worked, but `PointSize` read about 0 on
+  the tested device. Do not rely on that value.
+- Hand-written geometry shaders with standalone (non-block) built-ins crash
+  the tested Mali compiler, also with no `PointSize` at all, so standalone
+  `PointSize` handling is not verified on device.
+- A geometry shader storing the whole output `gl_PerVertex` block crashed the
+  compiler; the same block written member by member works.
+- Also crashed, cause not isolated: whole-block copy and whole-array load in a
+  tessellation control shader, vertex and geometry entry points in one module.
+- Not tested: inline shader modules (`maintenance5`) and shader objects
+  (not listed by the driver).
 
 `shaderClipDistance` limits:
 

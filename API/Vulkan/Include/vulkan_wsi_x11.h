@@ -323,11 +323,23 @@ static const char* const wsi_feat_names[] = {
     "sparseResidencyAliased","variableMultisampleRate","inheritedQueries" };
 #define WSI_N_FEATS (sizeof(VkPhysicalDeviceFeatures) / sizeof(VkBool32))
 
+#include "../Extensions/Scripts/vk_tg_point_size.h"
+static int wsi_tg_on;
+
 static void wsi_hw_features(VkPhysicalDevice pd, VkPhysicalDeviceFeatures* out) {
     memset(out, 0, sizeof *out);
     PFN_vkGetPhysicalDeviceFeatures f = (PFN_vkGetPhysicalDeviceFeatures)
         g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFeatures");
     if (f) f(pd, out);
+}
+
+static int wsi_tg_can(VkPhysicalDevice pd) {
+    const char* off = getenv("VK_EMU_TGPOINTSIZE");
+    if (off && off[0] == '0') return 0;
+    VkPhysicalDeviceFeatures f;
+    wsi_hw_features(pd, &f);
+    return !f.shaderTessellationAndGeometryPointSize &&
+           (f.geometryShader || f.tessellationShader);
 }
 
 static int wsi_d3d11_compat(void) {
@@ -2928,6 +2940,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceFeatures(VkPhysicalDevice pd, VkPhys
         g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFeatures");
     if (real) real(pd, f); else memset(f, 0, sizeof *f);
     if (vkdtc_available()) vkdtc_patch_features(f);
+    if (wsi_tg_can(pd)) f->shaderTessellationAndGeometryPointSize = VK_TRUE;
     if (wsi_fm_can(pd)) f->fillModeNonSolid = VK_TRUE;
     if (wsi_lo_can(pd)) f->logicOp = VK_TRUE;
     if (wsi_ds_can(pd)) f->dualSrcBlend = VK_TRUE;
@@ -4845,6 +4858,15 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
             }
     }
 
+    /* emulated tess/geom PointSize: wsi_clamp_features above hides it from the driver */
+    {
+        int want = ci->pEnabledFeatures && ci->pEnabledFeatures->shaderTessellationAndGeometryPointSize;
+        for (const VkBaseInStructure* p = (const void*)ci->pNext; p; p = p->pNext)
+            if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 &&
+                ((const VkPhysicalDeviceFeatures2*)p)->features.shaderTessellationAndGeometryPointSize) want = 1;
+        if (want && wsi_tg_can(pd)) wsi_tg_on = 1;
+    }
+
     /* emulated fillModeNonSolid needs geometryShader on the device */
     {
         const VkBaseInStructure* h = (const VkBaseInStructure*)ci->pNext;
@@ -5078,6 +5100,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceFeatures2(VkPhysicalDevice pd,
         g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFeatures2KHR");
     if (real) real(pd, f); else memset(&f->features, 0, sizeof f->features);
     if (vkdtc_available()) vkdtc_patch_features(&f->features);
+    if (wsi_tg_can(pd)) f->features.shaderTessellationAndGeometryPointSize = VK_TRUE;
     if (wsi_fm_can(pd)) f->features.fillModeNonSolid = VK_TRUE;
     if (wsi_lo_can(pd)) f->features.logicOp = VK_TRUE;
     if (wsi_ds_can(pd)) f->features.dualSrcBlend = VK_TRUE;
@@ -5397,6 +5420,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL wsi_CreateShaderModule(VkDevice d,
         uint32_t* fx = wsi_spv_fix_const_composite(code, nwords, &fw);
         if (fx) { fixed = fx; code = fx; nwords = fw; code_bytes = fw * 4; }
     }
+    uint32_t* tg = NULL;
+    if (wsi_tg_on && code && code_bytes >= 20) {
+        size_t tw = 0;
+        int lost = 0;
+        uint32_t* tx = wsi_tg_rewrite(code, nwords, &tw, &lost);
+        if (tx) {
+            tg = tx; code = tx; nwords = tw; code_bytes = tw * 4;
+            if (lost && wsi_dbg_enabled())
+                fprintf(stderr, "vulkan_debug: tess/geom PointSize write ignored, points stay 1.0\n");
+        }
+    }
     uint32_t* comb = NULL;
     size_t comb_words = 0;
     wsi_pair_info pairs[32];
@@ -5414,7 +5448,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL wsi_CreateShaderModule(VkDevice d,
         c.pCode = code;
         c.codeSize = code_bytes;
         r = real(d, &c, a, out);
-        if ((comb || fixed) && getenv("WSI_DUMP_FINAL_SPV")) {
+        if ((comb || fixed || tg) && getenv("WSI_DUMP_FINAL_SPV")) {
             static int cidx;
             char path[512];
             snprintf(path, sizeof path, "%s_%d.spv", getenv("WSI_DUMP_FINAL_SPV"), cidx++);
@@ -5442,6 +5476,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL wsi_CreateShaderModule(VkDevice d,
     }
     if (stripped) free(stripped);
     if (fixed) free(fixed);
+    if (tg) free(tg);
     if (comb) free(comb);
     return r;
 }
