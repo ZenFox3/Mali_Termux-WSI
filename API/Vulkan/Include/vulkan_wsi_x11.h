@@ -2611,6 +2611,7 @@ static wsi_drm_ids_fn wsi_drm_ids_sym(void) {
 #include "../Extensions/Scripts/vk_logicop.h"
 #include "../Extensions/Scripts/vk_dual_src_blend.h"
 #include "../Extensions/Scripts/vk_robustness2.h"
+#include "../Extensions/Scripts/vk_line_stipple.h"
 
 static const VkExtensionProperties wsi_adv_inst[] = {
     { "VK_KHR_get_display_properties2", 1 },
@@ -4948,6 +4949,32 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
         if (want && wsi_mv_can(pd)) wsi_mv_on = 1;
     }
 
+    /* emulated line stipple: needs geometryShader on the device */
+    if (wsi_ln_device(pd, ci->pNext)) {
+        wsi_ln_on = 1;
+        if (c2.pEnabledFeatures) {
+            if (c2.pEnabledFeatures != &f1) f1 = *c2.pEnabledFeatures;
+            f1.geometryShader = VK_TRUE;
+            c2.pEnabledFeatures = &f1;
+        } else if (head && head->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+            if (c2.pNext != &f2) f2 = *(const VkPhysicalDeviceFeatures2*)c2.pNext;
+            f2.features.geometryShader = VK_TRUE;
+            c2.pNext = &f2;
+        } else {
+            int in_chain = 0;   /* features2 further down the chain */
+            for (VkBaseOutStructure* p = (VkBaseOutStructure*)c2.pNext; p; p = p->pNext)
+                if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+                    ((VkPhysicalDeviceFeatures2*)p)->features.geometryShader = VK_TRUE;
+                    in_chain = 1;
+                }
+            if (!in_chain) {
+                memset(&f1, 0, sizeof f1);
+                f1.geometryShader = VK_TRUE;
+                c2.pEnabledFeatures = &f1;
+            }
+        }
+    }
+
     /* emulated shaderCullDistance: needs geometryShader on the device */
     {
         int want = ci->pEnabledFeatures && ci->pEnabledFeatures->shaderCullDistance;
@@ -5112,6 +5139,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceFeatures2(VkPhysicalDevice pd,
     if (real) real(pd, f); else memset(&f->features, 0, sizeof f->features);
     if (vkdtc_available()) vkdtc_patch_features(&f->features);
     wsi_rb2_features(pd, f->pNext);
+    wsi_ln_features(pd, f->pNext);
     if (wsi_tg_can(pd)) f->features.shaderTessellationAndGeometryPointSize = VK_TRUE;
     if (wsi_fm_can(pd)) f->features.fillModeNonSolid = VK_TRUE;
     if (wsi_lo_can(pd)) f->features.logicOp = VK_TRUE;
@@ -5391,7 +5419,8 @@ static uint32_t* wsi_spv_fix_const_composite(const uint32_t* in, size_t nwords, 
 /* Run our SPIR-V transforms above the extension wrappers so their shader
  * recorders see the final, valid module code. */
 static PFN_vkVoidFunction wsi_after_spv_lookup(VkDevice d, const char* n) {
-    PFN_vkVoidFunction f = wsi_ds_lookup(n);
+    PFN_vkVoidFunction f = wsi_ln_lookup(n);
+    if (!f) f = wsi_ds_lookup(n);
     if (!f) f = wsi_lo_lookup(n);
     if (!f) f = wsi_fm_lookup(n);
     if (!f) f = wsi_cd_lookup(n);
@@ -6027,7 +6056,8 @@ static PFN_vkVoidFunction wsi_spv_lookup(const char* n) {
 static PFN_vkVoidFunction VKAPI_CALL wsi_core_gipa(VkInstance i, const char* n) {
     if (!n) return NULL;
     { PFN_vkVoidFunction s = wsi_spv_lookup(n); if (s) return s; }
-    PFN_vkVoidFunction f = wsi_ds_lookup(n);
+    PFN_vkVoidFunction f = wsi_ln_lookup(n);
+    if (!f) f = wsi_ds_lookup(n);
     if (!f) f = wsi_lo_lookup(n);
     if (!f) f = wsi_fm_lookup(n);
     if (!f) f = wsi_cd_lookup(n);
@@ -6064,7 +6094,8 @@ static PFN_vkVoidFunction VKAPI_CALL wsi_core_gdpa(VkDevice d, const char* n) {
     if (!n) return NULL;
     { PFN_vkVoidFunction s = wsi_spv_lookup(n); if (s) return s; }
 
-    PFN_vkVoidFunction f = wsi_ds_lookup(n);
+    PFN_vkVoidFunction f = wsi_ln_lookup(n);
+    if (!f) f = wsi_ds_lookup(n);
     if (!f) f = wsi_lo_lookup(n);
     if (!f) f = wsi_fm_lookup(n);
     if (!f) f = wsi_cd_lookup(n);
@@ -6128,7 +6159,8 @@ static PFN_vkVoidFunction VKAPI_CALL wsi_core_gdpa(VkDevice d, const char* n) {
 
 /* what the app would get without the robustness2 hooks (same order as wsi_gdpa) */
 static PFN_vkVoidFunction wsi_rb2_next(VkDevice d, const char* n) {
-    PFN_vkVoidFunction f = wsi_ds_lookup(n);
+    PFN_vkVoidFunction f = wsi_ln_lookup(n);
+    if (!f) f = wsi_ds_lookup(n);
     if (!f) f = wsi_lo_lookup(n);
     if (!f) f = wsi_fm_lookup(n);
     if (!f) f = wsi_cd_lookup(n);
@@ -6150,6 +6182,7 @@ static PFN_vkVoidFunction VKAPI_CALL wsi_gipa(VkInstance i, const char* n) {
     if (!strcmp(n, "vkCreateDevice"))        return (PFN_vkVoidFunction)wsi_CreateDevice;
 
     PFN_vkVoidFunction own = wsi_rb2_lookup(VK_NULL_HANDLE, n);
+    if (!own) own = wsi_ln_lookup(n);
     if (!own) own = wsi_ds_lookup(n);
     if (!own) own = wsi_lo_lookup(n);
     if (!own) own = wsi_fm_lookup(n);
@@ -6170,6 +6203,7 @@ static PFN_vkVoidFunction VKAPI_CALL wsi_gdpa(VkDevice d, const char* n) {
     if (!n) return NULL;
     { PFN_vkVoidFunction s = wsi_spv_lookup(n); if (s) return s; }
     { PFN_vkVoidFunction b = wsi_rb2_lookup(d, n); if (b) return b; }
+    { PFN_vkVoidFunction b = wsi_ln_lookup(n); if (b) return b; }
     { PFN_vkVoidFunction b = wsi_ds_lookup(n); if (b) return b; }
     { PFN_vkVoidFunction b = wsi_lo_lookup(n); if (b) return b; }
     { PFN_vkVoidFunction b = wsi_fm_lookup(n); if (b) return b; }
