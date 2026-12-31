@@ -2620,6 +2620,7 @@ static wsi_drm_ids_fn wsi_drm_ids_sym(void) {
 #include "../Extensions/Scripts/vk_a2rgb10.h"
 #include "../Extensions/Scripts/vk_workgroup.h"
 #include "../Extensions/Scripts/vk_attr_divisor.h"
+#include "../Extensions/Scripts/vk_vulkan11_features.h"
 
 static const VkExtensionProperties wsi_adv_inst[] = {
     { "VK_KHR_get_display_properties2", 1 },
@@ -5156,9 +5157,16 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
         }
     }
 
+    /* VkPhysicalDeviceVulkan11Features is 1.2+: hand the driver the 1.1 structs.
+     * Must stay after all other pNext edits; the app's chain is restored below. */
+    wsi_v11_parts v11;
+    const void* v11_saved = NULL;
+    const void** v11_link = wsi_v11_lower(&c2, &v11, &v11_saved);
+
     if (!g_nly) {
         PFN_vkCreateDevice real = (PFN_vkCreateDevice)g_real_gipa(g_c->inst, "vkCreateDevice");
         VkResult r = real(pd, &c2, a, out);
+        if (v11_link) *v11_link = v11_saved;
         if (r) {
             fprintf(stderr, "vulkan_error:: vkCreateDevice failed (%d)\n", r);
             return r;
@@ -5192,9 +5200,13 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
     c2.pNext = &cb;
 
     PFN_vkCreateDevice headfn = (PFN_vkCreateDevice)g_ly[0].gipa(g_ly_inst, "vkCreateDevice");
-    if (!headfn) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!headfn) {
+        if (v11_link) *v11_link = v11_saved;
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
 
     VkResult r = headfn(pd, &c2, a, out);
+    if (v11_link) *v11_link = v11_saved;
     if (r) {
         fprintf(stderr, "vulkan_error:: vkCreateDevice failed (%d)\n", r);
         return r;
@@ -5261,6 +5273,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceFeatures2(VkPhysicalDevice pd,
     if (!real) real = (PFN_vkGetPhysicalDeviceFeatures2)
         g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFeatures2KHR");
     if (real) real(pd, f); else memset(&f->features, 0, sizeof f->features);
+    wsi_v11_features(real, pd, f->pNext);
     if (vkdtc_available()) vkdtc_patch_features(&f->features);
     wsi_rb2_features(pd, f->pNext);
     wsi_ln_features(pd, f->pNext);
