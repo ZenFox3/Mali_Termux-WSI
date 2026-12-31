@@ -28,6 +28,7 @@ typedef struct cr_arena {
 #define CR_STRIDE 256
 #define CR_BINDS 16
 #define CR_DYN 32
+enum { CR_VP = 1, CR_SC = 2, CR_BC = 4, CR_SREF = 8, CR_SCMP = 32, CR_SWR = 128 };
 
 typedef struct cr_chunk { VkBuffer buf; VkDeviceMemory mem; VkDescriptorPool pool; struct cr_chunk* next; } cr_chunk;
 typedef struct { VkPipelineLayout layout; uint32_t first, count, ndyn, dyn[CR_DYN]; VkDescriptorSet set[8]; } cr_bind;
@@ -38,6 +39,9 @@ typedef struct cr_cb {
     cr_chunk* chunks; cr_chunk* cur; uint32_t used;
     cr_arena* arenas; cr_arena* arena;
     uint32_t* count; uint32_t first, cap;   /* list of the open render pass */
+    VkRenderPass rp; uint32_t subpass;   /* for conditional clears */
+    VkPipeline gpipe; uint32_t has; VkViewport vp; VkRect2D sc; float blend[4];
+    uint32_t sref[2], scmp[2], swr[2];
     struct cr_cb* next;
 } cr_cb;
 
@@ -50,6 +54,7 @@ static VkPipelineLayout cr_pl;
 static VkPipeline cr_pipe, cr_draw_pipe;
 
 static PFN_vkVoidFunction wsi_below_cr(VkDevice d, const char* n);
+static void cr_clear_destroy(VkDevice d);
 #define CR_FN(n) PFN_##n n##_ = (PFN_##n)wsi_below_cr(cr_dev ? cr_dev : g_c->dev, #n)
 
 static int wsi_cr_can(VkPhysicalDevice pd) {
@@ -205,6 +210,7 @@ static void cr_rewind(cr_cb* s) {
     }
     s->arena = s->arenas; s->count = NULL;
     s->active = 0; s->pipe = VK_NULL_HANDLE; s->nbind = 0;
+    s->rp = VK_NULL_HANDLE; s->gpipe = VK_NULL_HANDLE; s->has = 0;
 }
 
 static void cr_drop(VkCommandBuffer cb, VkCommandPool pool, int all) {
@@ -258,6 +264,7 @@ static void VKAPI_CALL wsi_cr_DestroyDevice(VkDevice d, const VkAllocationCallba
     CR_FN(vkDestroyDevice); CR_FN(vkDestroyPipeline); CR_FN(vkDestroyPipelineLayout);
     CR_FN(vkDestroyDescriptorSetLayout);
     cr_drop(VK_NULL_HANDLE, VK_NULL_HANDLE, 1);
+    cr_clear_destroy(d);
     if (cr_pipe) vkDestroyPipeline_(d, cr_pipe, NULL);
     if (cr_draw_pipe) vkDestroyPipeline_(d, cr_draw_pipe, NULL);
     cr_draw_pipe = VK_NULL_HANDLE;
@@ -346,6 +353,7 @@ static void VKAPI_CALL wsi_cr_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBind
     CR_FN(vkCmdBindPipeline);
     cr_cb* s = cr_find(cb);
     if (s && bp == VK_PIPELINE_BIND_POINT_COMPUTE) s->pipe = p;
+    if (s && bp == VK_PIPELINE_BIND_POINT_GRAPHICS) s->gpipe = p;
     vkCmdBindPipeline_(cb, bp, p);
 }
 
@@ -610,19 +618,19 @@ static void VKAPI_CALL wsi_cr_##f(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize
 CR_INDIRECT(CmdDrawIndirect, 4)
 CR_INDIRECT(CmdDrawIndexedIndirect, 5)
 
-static void cr_pass_begin(VkCommandBuffer cb) {
+static void cr_pass_begin(VkCommandBuffer cb, VkRenderPass rp) {
     cr_cb* s = cr_find(cb);
-    if (s) cr_draw_block(s);
+    if (s) { s->rp = rp; s->subpass = 0; cr_draw_block(s); }
 }
 static void cr_pass_end(VkCommandBuffer cb) {
     cr_cb* s = cr_find(cb);
-    if (s) s->count = NULL;
+    if (s) { s->count = NULL; s->rp = VK_NULL_HANDLE; }
 }
 
 /* the helper goes in front of the pass */
 #define CR_BEGIN(f, params, args)                                  \
 static void VKAPI_CALL wsi_cr_##f params {                        \
-    CR_FN(vk##f); cr_pass_begin(cb); vk##f##_ args;               \
+    CR_FN(vk##f); cr_pass_begin(cb, i->renderPass); vk##f##_ args;               \
 }
 #define CR_END(f, params, args)                                    \
 static void VKAPI_CALL wsi_cr_##f params {                        \
@@ -638,7 +646,7 @@ CR_END(CmdEndRenderingKHR, (VkCommandBuffer cb), (cb))
 static void VKAPI_CALL wsi_cr_CmdBeginRenderingKHR(VkCommandBuffer cb, const VkRenderingInfoKHR* i) {
     CR_FN(vkCmdBeginRenderingKHR);
     /* nothing may be recorded between a suspended pass and its resume */
-    if (!(i->flags & VK_RENDERING_RESUMING_BIT_KHR)) cr_pass_begin(cb);
+    if (!(i->flags & VK_RENDERING_RESUMING_BIT_KHR)) cr_pass_begin(cb, VK_NULL_HANDLE);
     vkCmdBeginRenderingKHR_(cb, i);
 }
 
@@ -662,6 +670,8 @@ static void VKAPI_CALL wsi_cr_##f(VkCommandBuffer cb, uint32_t bx, uint32_t by, 
 CR_BASE(CmdDispatchBase)
 CR_BASE(CmdDispatchBaseKHR)
 
+#include "vk_conditional_clear.h"
+
 static PFN_vkVoidFunction wsi_cr_lookup(VkDevice d, const char* n) {
     if (!wsi_cr_on) return NULL;
     if (d) cr_dev = d;
@@ -675,6 +685,9 @@ static PFN_vkVoidFunction wsi_cr_lookup(VkDevice d, const char* n) {
     CR(CmdBindDescriptorSets); CR(CmdPipelineBarrier); CR(CmdDispatch); CR(CmdDispatchIndirect);
     CR(CmdDraw); CR(CmdDrawIndexed); CR(CmdDrawIndirect); CR(CmdDrawIndexedIndirect);
     CR(AllocateMemory);
+    CR(CreateRenderPass); CR(DestroyRenderPass); CR(CmdNextSubpass); CR(CmdClearAttachments);
+    CR(CmdSetViewport); CR(CmdSetScissor); CR(CmdSetBlendConstants);
+    CR(CmdSetStencilReference); CR(CmdSetStencilCompareMask); CR(CmdSetStencilWriteMask);
 #undef CR
     /* only where the function exists below us */
 #define CR(f) if (!strcmp(n, "vk" #f)) \
@@ -683,6 +696,8 @@ static PFN_vkVoidFunction wsi_cr_lookup(VkDevice d, const char* n) {
     CR(CmdEndRenderPass); CR(CmdEndRenderPass2); CR(CmdEndRenderPass2KHR);
     CR(CmdBeginRenderingKHR); CR(CmdEndRenderingKHR); CR(CmdPipelineBarrier2KHR);
     CR(CmdDispatchBase); CR(CmdDispatchBaseKHR);
+    CR(CreateRenderPass2); CR(CreateRenderPass2KHR);
+    CR(CmdNextSubpass2); CR(CmdNextSubpass2KHR);
 #undef CR
     return NULL;
 }

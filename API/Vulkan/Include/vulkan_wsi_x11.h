@@ -5021,17 +5021,21 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
         if (c2.pEnabledFeatures) {
             if (c2.pEnabledFeatures != &f1) f1 = *c2.pEnabledFeatures;
             f1.drawIndirectFirstInstance = VK_TRUE;
+            f1.independentBlend |= hw.independentBlend;
             c2.pEnabledFeatures = &f1;
         } else if (head && head->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
             if (c2.pNext != &f2) f2 = *(const VkPhysicalDeviceFeatures2*)c2.pNext;
             f2.features.drawIndirectFirstInstance = VK_TRUE;
+            f2.features.independentBlend |= hw.independentBlend;
             c2.pNext = &f2;
         } else {
             memset(&f1, 0, sizeof f1);
             f1.drawIndirectFirstInstance = VK_TRUE;
+            f1.independentBlend |= hw.independentBlend;
             VkPhysicalDeviceFeatures2* in_chain = NULL;   /* features2 further down the chain */
             for (VkBaseOutStructure* p = (VkBaseOutStructure*)c2.pNext; p; p = p->pNext)
                 if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) in_chain = (void*)p;
+            if (in_chain) in_chain->features.independentBlend |= hw.independentBlend;
             if (in_chain) in_chain->features.drawIndirectFirstInstance = VK_TRUE;
             else c2.pEnabledFeatures = &f1;
         }
