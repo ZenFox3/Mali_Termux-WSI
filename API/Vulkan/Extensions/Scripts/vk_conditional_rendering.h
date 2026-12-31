@@ -1,4 +1,4 @@
-/* VK_EXT_conditional_rendering, partial: off unless VK_EMU_CONDITIONAL=1.
+/* VK_EXT_conditional_rendering, partial. On by default; VK_EMU_CONDITIONAL=0 turns it off.
  * Dispatch/DispatchIndirect: a helper compute shader zeroes the group counts.
  * Draws (direct and indirect): they become indirect draws from a list in a layer buffer. A helper
  * shader recorded before each render pass reads the condition and the app's indirect arguments by
@@ -64,7 +64,7 @@ static void cr_dynamic_begin(void* cb_state, const VkRenderingInfoKHR* ri);
 
 static int wsi_cr_can(VkPhysicalDevice pd) {
     const char* on = getenv("VK_EMU_CONDITIONAL");
-    if (!on || on[0] != '1') return 0;
+    if (on && on[0] == '0') return 0;
     PFN_vkEnumerateDeviceExtensionProperties real = (PFN_vkEnumerateDeviceExtensionProperties)
         g_real_gipa(g_c->inst, "vkEnumerateDeviceExtensionProperties");
     uint32_t n = 0;
