@@ -2617,6 +2617,7 @@ static wsi_drm_ids_fn wsi_drm_ids_sym(void) {
 #include "../Extensions/Scripts/vk_line_stipple.h"
 #include "../Extensions/Scripts/vk_alpha_to_one.h"
 #include "../Extensions/Scripts/vk_depth_clamp.h"
+#include "../Extensions/Scripts/vk_attr_divisor.h"
 
 static const VkExtensionProperties wsi_adv_inst[] = {
     { "VK_KHR_get_display_properties2", 1 },
@@ -2727,6 +2728,9 @@ static VkResult VKAPI_CALL wsi_EnumerateDeviceExtensionProperties(VkPhysicalDevi
         VkExtensionProperties adv[WSI_N(wsi_adv_dev) + 16];
         size_t na = WSI_N(wsi_adv_dev);
         memcpy(adv, wsi_adv_dev, sizeof wsi_adv_dev);
+        int vd = wsi_vd_mode(pd);
+        if (vd != VD_NONE) adv[na++] = (VkExtensionProperties){ VD_KHR, 1 };
+        if (vd == VD_EMU) adv[na++] = (VkExtensionProperties){ VD_EXT, 3 };
         if (wsi_drm_ids_sym()) {
             VkExtensionProperties drm = { VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME,
                                           VK_EXT_PHYSICAL_DEVICE_DRM_SPEC_VERSION };
@@ -4796,6 +4800,7 @@ static VkResult wsi_device_created(VkPhysicalDevice pd, const VkDeviceCreateInfo
     if (wsi_load(g_c)) return VK_ERROR_INITIALIZATION_FAILED;
     wsi_bc_device_created(dev);
     wsi_rb2_device_created(dev);
+    if (wsi_vd_on) wsi_vd_device(dev);
     return VK_SUCCESS;
 }
 
@@ -4845,6 +4850,16 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
         if (!strcmp(name, "VK_KHR_dynamic_rendering") && wsi_dr_probe(pd)) {
             wsi_dr_on = 1;
             continue;
+        }
+        if (!strcmp(name, VD_EXT) || !strcmp(name, VD_KHR)) {
+            int vd = wsi_vd_mode(pd);
+            if (vd == VD_EMU) { wsi_vd_on = 1; continue; }
+            if (vd == VD_ALIAS) {
+                int have = 0;
+                for (uint32_t k = 0; k < ne; k++) if (!strcmp(ext[k], VD_EXT)) have = 1;
+                if (have) continue;
+                name = VD_EXT;
+            }
         }
         ext[ne++] = name;
     }
@@ -5238,6 +5253,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceFeatures2(VkPhysicalDevice pd,
     if (vkdtc_available()) vkdtc_patch_features(&f->features);
     wsi_rb2_features(pd, f->pNext);
     wsi_ln_features(pd, f->pNext);
+    wsi_vd_features(pd, f->pNext);
     if (wsi_a2o_can(pd)) f->features.alphaToOne = VK_TRUE;
     if (wsi_tg_can(pd)) f->features.shaderTessellationAndGeometryPointSize = VK_TRUE;
     if (wsi_fm_can(pd)) f->features.fillModeNonSolid = VK_TRUE;
@@ -5330,6 +5346,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceProperties2(VkPhysicalDevice pd,
     wsi_mv_limits(pd, &p->properties.limits);
     wsi_ds_limits(pd, &p->properties.limits);
     wsi_rb2_properties(pd, p->pNext);
+    wsi_vd_properties(pd, p->pNext);
     if (wsi_m4_can(pd))
         for (VkBaseOutStructure* q = (VkBaseOutStructure*)p->pNext; q; q = q->pNext)
             if (q->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES_KHR)
@@ -6369,15 +6386,22 @@ static PFN_vkVoidFunction wsi_below_cr(VkDevice d, const char* n) {
 
 static PFN_vkVoidFunction VKAPI_CALL wsi_gipa(VkInstance i, const char* n) {
     if (!n) return NULL;
-    PFN_vkVoidFunction f = wsi_cr_lookup(VK_NULL_HANDLE, n);
+    PFN_vkVoidFunction f = wsi_vd_lookup(VK_NULL_HANDLE, n);
+    if (!f) f = wsi_cr_lookup(VK_NULL_HANDLE, n);
     if (!f) f = wsi_m5_lookup(VK_NULL_HANDLE, n);
     return f ? f : wsi_gipa_base(i, n);
 }
 
-static PFN_vkVoidFunction VKAPI_CALL wsi_gdpa(VkDevice d, const char* n) {
-    if (!n) return NULL;
+/* everything below the attribute divisor hooks */
+static PFN_vkVoidFunction wsi_below_vd(VkDevice d, const char* n) {
     PFN_vkVoidFunction f = wsi_cr_lookup(d, n);
     return f ? f : wsi_below_cr(d, n);
+}
+
+static PFN_vkVoidFunction VKAPI_CALL wsi_gdpa(VkDevice d, const char* n) {
+    if (!n) return NULL;
+    PFN_vkVoidFunction f = wsi_vd_lookup(d, n);
+    return f ? f : wsi_below_vd(d, n);
 }
 
 #define WSI_LD(n) do { PFN_vkGetDeviceProcAddr real_gdpa = wsi_real_gdpa_get(); \
