@@ -4863,6 +4863,12 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
 #endif
     free(dx);
 
+    if (wsi_cr_on && ne < 160) {
+        int have = 0;
+        for (uint32_t i = 0; i < ne; i++) if (!strcmp(ext[i], "VK_KHR_buffer_device_address")) have = 1;
+        if (!have) ext[ne++] = "VK_KHR_buffer_device_address";
+    }
+
     VkDeviceCreateInfo c2 = *ci;
     c2.enabledExtensionCount = ne;
     c2.ppEnabledExtensionNames = ext;
@@ -5087,6 +5093,27 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
         }
     }
 #endif
+
+    /* the conditional draw helper reads buffers by address */
+    VkPhysicalDeviceBufferDeviceAddressFeaturesKHR cr_bda = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR };
+    if (wsi_cr_on) {
+        int has = 0;
+        for (VkBaseOutStructure* p = (VkBaseOutStructure*)c2.pNext; p; p = p->pNext) {
+            if (p->sType == cr_bda.sType) {
+                ((VkPhysicalDeviceBufferDeviceAddressFeaturesKHR*)p)->bufferDeviceAddress = VK_TRUE;
+                has = 1;
+            } else if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+                ((VkPhysicalDeviceVulkan12Features*)p)->bufferDeviceAddress = VK_TRUE;
+                has = 1;
+            }
+        }
+        if (!has) {
+            cr_bda.bufferDeviceAddress = VK_TRUE;
+            cr_bda.pNext = (void*)c2.pNext;
+            c2.pNext = &cr_bda;
+        }
+    }
 
     if (!g_nly) {
         PFN_vkCreateDevice real = (PFN_vkCreateDevice)g_real_gipa(g_c->inst, "vkCreateDevice");

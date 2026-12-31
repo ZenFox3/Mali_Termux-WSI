@@ -1,9 +1,10 @@
 /* VK_EXT_conditional_rendering, partial: off unless VK_EMU_CONDITIONAL=1.
  * Dispatch/DispatchIndirect: a helper compute shader zeroes the group counts.
- * Draw/DrawIndexed: they become indirect draws. The helper is recorded at Begin, outside the
- * render pass, and zeroes instanceCount; the CPU fills its draw list while recording.
- * Always run: draws of a block begun inside a render pass, indirect draws, clears,
- * vkCmdDispatchBase. */
+ * Draws (direct and indirect): they become indirect draws from a list in a layer buffer. A helper
+ * shader recorded before each render pass reads the condition and the app's indirect arguments by
+ * buffer device address; the CPU fills the list while the pass is recorded.
+ * Always run: clears, vkCmdDispatchBase, draws in secondary command buffers and in resumed
+ * dynamic rendering. */
 #ifndef WSI_VK_CONDITIONAL_H
 #define WSI_VK_CONDITIONAL_H
 
@@ -16,7 +17,8 @@ static const uint32_t cr_draw_spv[] =
 
 #define CR_ARENA (1u << 19)   /* bytes of draw list per chunk */
 #define CR_BLOCKS 256         /* conditional blocks per chunk */
-#define CR_ENTRY 24u
+#define CR_ENTRY 80u   /* struct Draw in cr_draw.comp */
+#define CR_OUT 52u     /* offset of its cmd[] */
 typedef struct cr_arena {
     VkBuffer buf; VkDeviceMemory mem; VkDescriptorPool pool; char* map;
     uint32_t used, blocks; struct cr_arena* next;
@@ -31,11 +33,11 @@ typedef struct cr_chunk { VkBuffer buf; VkDeviceMemory mem; VkDescriptorPool poo
 typedef struct { VkPipelineLayout layout; uint32_t first, count, ndyn, dyn[CR_DYN]; VkDescriptorSet set[8]; } cr_bind;
 typedef struct cr_cb {
     VkCommandBuffer cb; VkCommandPool pool;
-    int active; uint32_t inverted, index; VkBuffer cond;
+    int active; uint32_t inverted, index; VkBuffer cond; uint64_t cond_addr;
     VkPipeline pipe; cr_bind bind[CR_BINDS]; uint32_t nbind;
     cr_chunk* chunks; cr_chunk* cur; uint32_t used;
     cr_arena* arenas; cr_arena* arena;
-    int inpass; uint32_t* count; uint32_t first, cap;   /* draw block: list offset and room */
+    uint32_t* count; uint32_t first, cap;   /* list of the open render pass */
     struct cr_cb* next;
 } cr_cb;
 
@@ -48,7 +50,6 @@ static VkPipelineLayout cr_pl;
 static VkPipeline cr_pipe, cr_draw_pipe;
 
 static PFN_vkVoidFunction wsi_below_cr(VkDevice d, const char* n);
-static void cr_draw_block(cr_cb* s);
 #define CR_FN(n) PFN_##n n##_ = (PFN_##n)wsi_below_cr(cr_dev ? cr_dev : g_c->dev, #n)
 
 static int wsi_cr_can(VkPhysicalDevice pd) {
@@ -60,12 +61,21 @@ static int wsi_cr_can(VkPhysicalDevice pd) {
     if (!real || real(pd, NULL, &n, NULL)) return 0;
     VkExtensionProperties* x = malloc((n + 1) * sizeof *x);
     if (!x) return 0;
-    int have = 0;
+    int have = 0, bda = 0;
     real(pd, NULL, &n, x);
-    for (uint32_t i = 0; i < n; i++)
+    for (uint32_t i = 0; i < n; i++) {
         if (!strcmp(x[i].extensionName, "VK_EXT_conditional_rendering")) have = 1;
+        if (!strcmp(x[i].extensionName, "VK_KHR_buffer_device_address")) bda = 1;
+    }
     free(x);
-    return !have;
+    PFN_vkGetPhysicalDeviceFeatures2 feat = (PFN_vkGetPhysicalDeviceFeatures2)
+        g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFeatures2");
+    if (have || !bda || !feat) return 0;
+    VkPhysicalDeviceBufferDeviceAddressFeaturesKHR b = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR };
+    VkPhysicalDeviceFeatures2 f = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &b };
+    feat(pd, &f);
+    return b.bufferDeviceAddress == VK_TRUE;
 }
 
 static cr_cb* cr_find(VkCommandBuffer cb) {
@@ -193,7 +203,7 @@ static void cr_rewind(cr_cb* s) {
         vkResetDescriptorPool_(cr_dev, a->pool, 0);
         a->used = a->blocks = 0;
     }
-    s->arena = s->arenas; s->inpass = 0; s->count = NULL;
+    s->arena = s->arenas; s->count = NULL;
     s->active = 0; s->pipe = VK_NULL_HANDLE; s->nbind = 0;
 }
 
@@ -271,9 +281,65 @@ static VkResult VKAPI_CALL wsi_cr_CreateBuffer(VkDevice d, const VkBufferCreateI
         usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     }
     if (usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT) usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if ((ci->usage | usage) & (VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT))
+        usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR;
     c.usage = usage;
     if (in) { u2 = *in; u2.usage = usage; u2.pNext = c.pNext; c.pNext = &u2; }
     return vkCreateBuffer_(d, &c, a, out);
+}
+
+/* any buffer may be bound to any allocation, so all of them need the device address flag */
+static VkResult VKAPI_CALL wsi_cr_AllocateMemory(VkDevice d, const VkMemoryAllocateInfo* ai,
+        const VkAllocationCallbacks* a, VkDeviceMemory* out) {
+    CR_FN(vkAllocateMemory);
+    VkMemoryAllocateFlagsInfo* old = NULL;
+    for (const VkBaseInStructure* p = ai->pNext; p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO) old = (void*)(uintptr_t)p;
+        /* imported memory is left as the app described it */
+        if (p->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR ||
+            p->sType == (VkStructureType)1000129000 /* import AHardwareBuffer */)
+            return vkAllocateMemory_(d, ai, a, out);
+    }
+    if (old) {
+        VkMemoryAllocateFlags keep = old->flags;
+        old->flags |= VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT_KHR;
+        VkResult r = vkAllocateMemory_(d, ai, a, out);
+        old->flags = keep;
+        return r;
+    }
+    VkMemoryAllocateFlagsInfo fi = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO };
+    fi.pNext = ai->pNext;
+    fi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT_KHR;
+    VkMemoryAllocateInfo c = *ai;
+    c.pNext = &fi;
+    return vkAllocateMemory_(d, &c, a, out);
+}
+
+static uint64_t cr_address(VkBuffer buf) {
+    CR_FN(vkGetBufferDeviceAddressKHR);
+    VkBufferDeviceAddressInfoKHR i = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO_KHR };
+    i.buffer = buf;
+    return vkGetBufferDeviceAddressKHR_(cr_dev, &i);
+}
+
+/* synchronization2 names the same two bits */
+static void VKAPI_CALL wsi_cr_CmdPipelineBarrier2KHR(VkCommandBuffer cb, const VkDependencyInfoKHR* dep) {
+    CR_FN(vkCmdPipelineBarrier2KHR);
+    VkDependencyInfoKHR c = *dep;
+    VkMemoryBarrier2KHR* m = malloc((dep->memoryBarrierCount + 1) * sizeof *m);
+    VkBufferMemoryBarrier2KHR* b = malloc((dep->bufferMemoryBarrierCount + 1) * sizeof *b);
+#define CR_FIX(x)                                                                              \
+    if ((x).srcStageMask & 0x40000ull) (x).srcStageMask = ((x).srcStageMask & ~0x40000ull) | 0x10000ull; \
+    if ((x).dstStageMask & 0x40000ull) (x).dstStageMask = ((x).dstStageMask & ~0x40000ull) | 0x10000ull; \
+    if ((x).dstAccessMask & 0x100000ull) (x).dstAccessMask = ((x).dstAccessMask & ~0x100000ull) | 0x8000ull
+    if (m && b) {
+        for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) { m[i] = dep->pMemoryBarriers[i]; CR_FIX(m[i]); }
+        for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; i++) { b[i] = dep->pBufferMemoryBarriers[i]; CR_FIX(b[i]); }
+        c.pMemoryBarriers = m; c.pBufferMemoryBarriers = b;
+    }
+#undef CR_FIX
+    vkCmdPipelineBarrier2KHR_(cb, &c);
+    free(m); free(b);
 }
 
 static void VKAPI_CALL wsi_cr_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
@@ -341,12 +407,11 @@ static void VKAPI_CALL wsi_cr_CmdBeginConditionalRendering(VkCommandBuffer cb,
     s->cond = bi->buffer;
     s->index = (uint32_t)(bi->offset / 4);
     s->inverted = (bi->flags & VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT) != 0;
-    s->count = NULL;
-    if (!s->inpass) cr_draw_block(s);
+    s->cond_addr = cr_address(bi->buffer) + bi->offset;
 }
 static void VKAPI_CALL wsi_cr_CmdEndConditionalRendering(VkCommandBuffer cb) {
     cr_cb* s = cr_find(cb);
-    if (s) { s->active = 0; s->count = NULL; }
+    if (s) s->active = 0;
 }
 
 static void cr_barrier(VkCommandBuffer cb, VkPipelineStageFlags ss, VkAccessFlags sa,
@@ -367,8 +432,9 @@ static void cr_restore(cr_cb* s) {
     }
 }
 
-/* record the draw helper (outside a render pass); its count grows as draws are recorded */
+/* record the draw helper before a render pass; its count grows as draws are recorded */
 static void cr_draw_block(cr_cb* s) {
+    s->count = NULL;
     CR_FN(vkCmdBindPipeline); CR_FN(vkCmdBindDescriptorSets); CR_FN(vkCmdDispatch);
     CR_FN(vkAllocateDescriptorSets); CR_FN(vkUpdateDescriptorSets);
     if (!cr_setup()) goto fail;
@@ -387,7 +453,7 @@ static void cr_draw_block(cr_cb* s) {
     VkDescriptorSet set;
     if (vkAllocateDescriptorSets_(cr_dev, &ai, &set)) goto fail;
     a->blocks++;
-    VkDescriptorBufferInfo bi[2] = { { a->buf, a->used, VK_WHOLE_SIZE }, { s->cond, 0, VK_WHOLE_SIZE } };
+    VkDescriptorBufferInfo bi[2] = { { a->buf, a->used, VK_WHOLE_SIZE }, { a->buf, 0, VK_WHOLE_SIZE } };
     VkWriteDescriptorSet w[2];
     memset(w, 0, sizeof w);
     for (uint32_t i = 0; i < 2; i++) {
@@ -398,7 +464,7 @@ static void cr_draw_block(cr_cb* s) {
     }
     vkUpdateDescriptorSets_(cr_dev, 2, w, 0, NULL);
     uint32_t* head = (uint32_t*)(a->map + a->used);
-    head[0] = 0; head[1] = s->inverted; head[2] = s->index; head[3] = 0;
+    head[0] = head[1] = head[2] = head[3] = 0;
     s->count = head;
     s->first = a->used + 16;
     s->cap = (CR_ARENA - s->first) / CR_ENTRY;
@@ -417,20 +483,28 @@ fail:
     fprintf(stderr, "vulkan_error:: conditional rendering: draws of this block stay unconditional\n");
 }
 
-/* add one draw to the block; returns its offset in the arena, or 0 */
-static VkDeviceSize cr_draw_add(cr_cb* s, const uint32_t cmd[5]) {
-    if (!s->count || s->count[0] >= s->cap) {
+/* add n draws to the list; args for a direct draw, else they are read from src. Returns the
+ * arena offset of the first command, or 0 if they have to stay unconditional */
+static VkDeviceSize cr_draw_add(cr_cb* s, uint32_t n, uint32_t words, const uint32_t* args,
+        uint64_t src, uint32_t stride) {
+    if (!s->count || n > s->cap - s->count[0]) {
         static int warned;
-        if (!warned++) fprintf(stderr, "vulkan_warning:: draw not conditional (block begun inside a render pass, or too long)\n");
+        if (!warned++) fprintf(stderr, "vulkan_warning:: draw not conditional (no list for this pass, or full)\n");
         return 0;
     }
     uint32_t off = s->first + s->count[0] * CR_ENTRY;
-    uint32_t* e = (uint32_t*)(s->arena->map + off);
-    memcpy(e, cmd, 20);
-    e[5] = cmd[1];
-    s->count[0]++;
-    s->arena->used = (off + CR_ENTRY + 255) & ~255u;
-    return off;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t* e = (uint32_t*)(s->arena->map + off + i * CR_ENTRY);
+        uint64_t from = src ? src + (uint64_t)i * stride : 0;
+        memset(e, 0, CR_ENTRY);
+        e[0] = (uint32_t)s->cond_addr; e[1] = (uint32_t)(s->cond_addr >> 32);
+        e[2] = (uint32_t)from; e[3] = (uint32_t)(from >> 32);
+        e[4] = s->inverted; e[5] = words;
+        if (args) memcpy(e + 8, args, words * 4);
+    }
+    s->count[0] += n;
+    s->arena->used = (off + n * CR_ENTRY + 255) & ~255u;
+    return off + CR_OUT;
 }
 
 /* args: direct group counts, or NULL to take them from ibuf at ioff */
@@ -510,8 +584,8 @@ static void VKAPI_CALL wsi_cr_CmdDispatchIndirect(VkCommandBuffer cb, VkBuffer b
 static void VKAPI_CALL wsi_cr_CmdDraw(VkCommandBuffer cb, uint32_t nv, uint32_t ni,
         uint32_t fv, uint32_t fi) {
     cr_cb* s = cr_find(cb);
-    uint32_t cmd[5] = { nv, ni, fv, fi, 0 };
-    VkDeviceSize off = s && s->active ? cr_draw_add(s, cmd) : 0;
+    uint32_t cmd[4] = { nv, ni, fv, fi };
+    VkDeviceSize off = s && s->active ? cr_draw_add(s, 1, 4, cmd, 0, 0) : 0;
     if (off) { CR_FN(vkCmdDrawIndirect); vkCmdDrawIndirect_(cb, s->arena->buf, off, 1, CR_ENTRY); }
     else { CR_FN(vkCmdDraw); vkCmdDraw_(cb, nv, ni, fv, fi); }
 }
@@ -519,27 +593,54 @@ static void VKAPI_CALL wsi_cr_CmdDrawIndexed(VkCommandBuffer cb, uint32_t nx, ui
         uint32_t fx, int32_t vo, uint32_t fi) {
     cr_cb* s = cr_find(cb);
     uint32_t cmd[5] = { nx, ni, fx, (uint32_t)vo, fi };
-    VkDeviceSize off = s && s->active ? cr_draw_add(s, cmd) : 0;
+    VkDeviceSize off = s && s->active ? cr_draw_add(s, 1, 5, cmd, 0, 0) : 0;
     if (off) { CR_FN(vkCmdDrawIndexedIndirect); vkCmdDrawIndexedIndirect_(cb, s->arena->buf, off, 1, CR_ENTRY); }
     else { CR_FN(vkCmdDrawIndexed); vkCmdDrawIndexed_(cb, nx, ni, fx, vo, fi); }
 }
+#define CR_INDIRECT(f, words)                                                              \
+static void VKAPI_CALL wsi_cr_##f(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize at,      \
+        uint32_t n, uint32_t stride) {                                                     \
+    CR_FN(vk##f);                                                                          \
+    cr_cb* s = cr_find(cb);                                                                \
+    VkDeviceSize off = s && s->active && n                                                 \
+        ? cr_draw_add(s, n, words, NULL, cr_address(buf) + at, stride) : 0;                \
+    if (off) vk##f##_(cb, s->arena->buf, off, n, CR_ENTRY);                                \
+    else vk##f##_(cb, buf, at, n, stride);                                                 \
+}
+CR_INDIRECT(CmdDrawIndirect, 4)
+CR_INDIRECT(CmdDrawIndexedIndirect, 5)
 
-static void cr_pass(VkCommandBuffer cb, int in) {
+static void cr_pass_begin(VkCommandBuffer cb) {
     cr_cb* s = cr_find(cb);
-    if (s) s->inpass = in;
+    if (s) cr_draw_block(s);
 }
-#define CR_PASS(f, in, params, args)                              \
+static void cr_pass_end(VkCommandBuffer cb) {
+    cr_cb* s = cr_find(cb);
+    if (s) s->count = NULL;
+}
+
+/* the helper goes in front of the pass */
+#define CR_BEGIN(f, params, args)                                  \
 static void VKAPI_CALL wsi_cr_##f params {                        \
-    CR_FN(vk##f); cr_pass(cb, in); vk##f##_ args;                 \
+    CR_FN(vk##f); cr_pass_begin(cb); vk##f##_ args;               \
 }
-CR_PASS(CmdBeginRenderPass, 1, (VkCommandBuffer cb, const VkRenderPassBeginInfo* i, VkSubpassContents c), (cb, i, c))
-CR_PASS(CmdBeginRenderPass2, 1, (VkCommandBuffer cb, const VkRenderPassBeginInfo* i, const VkSubpassBeginInfo* c), (cb, i, c))
-CR_PASS(CmdBeginRenderPass2KHR, 1, (VkCommandBuffer cb, const VkRenderPassBeginInfo* i, const VkSubpassBeginInfo* c), (cb, i, c))
-CR_PASS(CmdEndRenderPass, 0, (VkCommandBuffer cb), (cb))
-CR_PASS(CmdEndRenderPass2, 0, (VkCommandBuffer cb, const VkSubpassEndInfo* i), (cb, i))
-CR_PASS(CmdEndRenderPass2KHR, 0, (VkCommandBuffer cb, const VkSubpassEndInfo* i), (cb, i))
-CR_PASS(CmdBeginRenderingKHR, 1, (VkCommandBuffer cb, const VkRenderingInfoKHR* i), (cb, i))
-CR_PASS(CmdEndRenderingKHR, 0, (VkCommandBuffer cb), (cb))
+#define CR_END(f, params, args)                                    \
+static void VKAPI_CALL wsi_cr_##f params {                        \
+    CR_FN(vk##f); vk##f##_ args; cr_pass_end(cb);                 \
+}
+CR_BEGIN(CmdBeginRenderPass, (VkCommandBuffer cb, const VkRenderPassBeginInfo* i, VkSubpassContents c), (cb, i, c))
+CR_BEGIN(CmdBeginRenderPass2, (VkCommandBuffer cb, const VkRenderPassBeginInfo* i, const VkSubpassBeginInfo* c), (cb, i, c))
+CR_BEGIN(CmdBeginRenderPass2KHR, (VkCommandBuffer cb, const VkRenderPassBeginInfo* i, const VkSubpassBeginInfo* c), (cb, i, c))
+CR_END(CmdEndRenderPass, (VkCommandBuffer cb), (cb))
+CR_END(CmdEndRenderPass2, (VkCommandBuffer cb, const VkSubpassEndInfo* i), (cb, i))
+CR_END(CmdEndRenderPass2KHR, (VkCommandBuffer cb, const VkSubpassEndInfo* i), (cb, i))
+CR_END(CmdEndRenderingKHR, (VkCommandBuffer cb), (cb))
+static void VKAPI_CALL wsi_cr_CmdBeginRenderingKHR(VkCommandBuffer cb, const VkRenderingInfoKHR* i) {
+    CR_FN(vkCmdBeginRenderingKHR);
+    /* nothing may be recorded between a suspended pass and its resume */
+    if (!(i->flags & VK_RENDERING_RESUMING_BIT_KHR)) cr_pass_begin(cb);
+    vkCmdBeginRenderingKHR_(cb, i);
+}
 
 static PFN_vkVoidFunction wsi_cr_lookup(VkDevice d, const char* n) {
     if (!wsi_cr_on) return NULL;
@@ -552,14 +653,15 @@ static PFN_vkVoidFunction wsi_cr_lookup(VkDevice d, const char* n) {
     CR(AllocateCommandBuffers); CR(FreeCommandBuffers); CR(DestroyCommandPool);
     CR(BeginCommandBuffer); CR(DestroyDevice); CR(CreateBuffer); CR(CmdBindPipeline);
     CR(CmdBindDescriptorSets); CR(CmdPipelineBarrier); CR(CmdDispatch); CR(CmdDispatchIndirect);
-    CR(CmdDraw); CR(CmdDrawIndexed);
+    CR(CmdDraw); CR(CmdDrawIndexed); CR(CmdDrawIndirect); CR(CmdDrawIndexedIndirect);
+    CR(AllocateMemory);
 #undef CR
     /* only where the function exists below us */
 #define CR(f) if (!strcmp(n, "vk" #f)) \
         return wsi_below_cr(d ? d : g_c->dev, n) ? (PFN_vkVoidFunction)wsi_cr_##f : NULL
     CR(CmdBeginRenderPass); CR(CmdBeginRenderPass2); CR(CmdBeginRenderPass2KHR);
     CR(CmdEndRenderPass); CR(CmdEndRenderPass2); CR(CmdEndRenderPass2KHR);
-    CR(CmdBeginRenderingKHR); CR(CmdEndRenderingKHR);
+    CR(CmdBeginRenderingKHR); CR(CmdEndRenderingKHR); CR(CmdPipelineBarrier2KHR);
 #undef CR
     return NULL;
 }

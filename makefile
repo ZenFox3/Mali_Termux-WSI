@@ -283,7 +283,7 @@ $(VK_BC_OBJ): $(VK_BC_SRC) $(VK_BC_HDRS) $(VK_BC_SPV_H)
 
 $(BUILD)/vk/cr_%.inc: API/Vulkan/Extensions/Scripts/cr_%.comp
 	@mkdir -p $(BUILD)/vk
-	$(or $(GLSLC),glslc) -mfmt=c $< -o $@
+	$(or $(GLSLC),glslc) --target-env=vulkan1.1 -mfmt=c $< -o $@
 
 $(VK_OUT): $(BUILD)/vk/cr_select.inc $(BUILD)/vk/cr_draw.inc $(VK_SRC) $(VK_DEPS) $(VK_WL_SRC) $(VK_WL_HDR) $(VK_BC_OBJ)
 	@mkdir -p $(BUILD)
