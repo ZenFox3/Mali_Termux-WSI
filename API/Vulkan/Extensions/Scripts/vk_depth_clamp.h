@@ -10,6 +10,9 @@
 #include "vk_depth_clamp_spirv.h"
 
 static int wsi_dc_on;
+static int wsi_cs_emu;   /* vk_workgroup.h: same sharing */
+static VkResult VKAPI_CALL wsi_cs_CreateComputePipelines(VkDevice, VkPipelineCache, uint32_t,
+    const VkComputePipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline*);
 static int wsi_af_emu;   /* vk_a2rgb10.h: it shares the module copies kept here */
 static VkResult VKAPI_CALL wsi_af_CreateGraphicsPipelines(VkDevice, VkPipelineCache, uint32_t,
     const VkGraphicsPipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline*);
@@ -168,11 +171,14 @@ static VkResult VKAPI_CALL wsi_dc_CreateGraphicsPipelines(VkDevice d, VkPipeline
 }
 
 static PFN_vkVoidFunction wsi_dc_lookup(const char* n) {
-    if (!wsi_dc_on && !wsi_af_emu) return NULL;
+    if (!wsi_dc_on && !wsi_af_emu && !wsi_cs_emu) return NULL;
+    if (wsi_cs_emu && !strcmp(n, "vkCreateComputePipelines"))
+        return (PFN_vkVoidFunction)wsi_cs_CreateComputePipelines;
     if (wsi_af_emu && !strcmp(n, "vkCreateGraphicsPipelines"))
         return (PFN_vkVoidFunction)wsi_af_CreateGraphicsPipelines;
 #define DC(f) if (!strcmp(n, "vk" #f)) return (PFN_vkVoidFunction)wsi_dc_##f
-    DC(CreateShaderModule); DC(DestroyShaderModule); DC(CreateGraphicsPipelines);
+    DC(CreateShaderModule); DC(DestroyShaderModule);
+    if (wsi_dc_on) { DC(CreateGraphicsPipelines); }
 #undef DC
     return NULL;
 }

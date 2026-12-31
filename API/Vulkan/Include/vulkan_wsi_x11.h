@@ -2618,6 +2618,7 @@ static wsi_drm_ids_fn wsi_drm_ids_sym(void) {
 #include "../Extensions/Scripts/vk_alpha_to_one.h"
 #include "../Extensions/Scripts/vk_depth_clamp.h"
 #include "../Extensions/Scripts/vk_a2rgb10.h"
+#include "../Extensions/Scripts/vk_workgroup.h"
 #include "../Extensions/Scripts/vk_attr_divisor.h"
 
 static const VkExtensionProperties wsi_adv_inst[] = {
@@ -4805,6 +4806,12 @@ static VkResult wsi_device_created(VkPhysicalDevice pd, const VkDeviceCreateInfo
     wsi_rb2_device_created(dev);
     if (wsi_vd_on) wsi_vd_device(dev);
     wsi_af_emu = wsi_af_mask(pd);
+    wsi_cs_device(pd);
+    wsi_cs_emu = wsi_cs_hw != 0;
+    if (wsi_dbg_enabled() && (wsi_dc_on || wsi_vd_on || wsi_af_emu || wsi_cs_emu))
+        fprintf(stderr, "vulkan_info:: emulation on:%s%s%s%s\n",
+                wsi_dc_on ? " depthClamp" : "", wsi_vd_on ? " vertex_attribute_divisor" : "",
+                wsi_af_emu ? " A2R10G10B10" : "", wsi_cs_emu ? " workgroup" : "");
     return VK_SUCCESS;
 }
 
@@ -5347,6 +5354,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceProperties2(VkPhysicalDevice pd,
     if (!real) return;
     real(pd, p);
     wsi_cd_limits(pd, &p->properties.limits);
+    wsi_cs_limits(&p->properties.limits);
     wsi_mv_limits(pd, &p->properties.limits);
     wsi_ds_limits(pd, &p->properties.limits);
     wsi_rb2_properties(pd, p->pNext);
@@ -5386,6 +5394,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceProperties(VkPhysicalDevice pd,
     if (!real) return;
     real(pd, p);
     wsi_cd_limits(pd, &p->limits);
+    wsi_cs_limits(&p->limits);
     wsi_mv_limits(pd, &p->limits);
     wsi_ds_limits(pd, &p->limits);
 }
