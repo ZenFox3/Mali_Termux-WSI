@@ -1,7 +1,7 @@
 /* Conditional vkCmdClearAttachments: each rect becomes a conditional indirect draw.
  * Color comes from the blend constants and depth from the viewport range, so only the graphics
  * pipeline, viewport 0, scissor 0, blend constants and stencil state have to be restored.
- * Stays unconditional: dynamic rendering, layers other than 0, formats without blending
+ * Stays unconditional: resumed dynamic rendering, layers other than 0, formats without blending
  * (integer, some 32-bit float), more than 4 color attachments, secondary command buffers. */
 #ifndef WSI_VK_CONDITIONAL_CLEAR_H
 #define WSI_VK_CONDITIONAL_CLEAR_H
@@ -14,13 +14,84 @@ static const uint32_t cr_fs_spv[] =
 ;
 
 #define CR_SUB 8
-typedef struct { uint32_t ncolor; VkFormat color[4]; VkFormat ds; VkSampleCountFlagBits samples; } cr_sub;
 typedef struct cr_rp { VkRenderPass rp; uint32_t nsub; cr_sub sub[CR_SUB]; struct cr_rp* next; } cr_rp;
 typedef struct cr_clp { VkRenderPass rp; uint32_t sub; int color; VkImageAspectFlags aspects;
-                        VkPipeline pipe; struct cr_clp* next; } cr_clp;
+                        cr_sub key; VkPipeline pipe; struct cr_clp* next; } cr_clp;
+/* image -> samples, view -> format and samples */
+typedef struct cr_obj { uint64_t h; VkFormat format; VkSampleCountFlagBits samples; struct cr_obj* next; } cr_obj;
+static cr_obj* cr_objs[256];
+#define CR_SLOT(h) (((h) >> 4 ^ (h) >> 12) & 255)
 static cr_rp* cr_rps;
 static cr_clp* cr_clps;
 static VkPipelineLayout cr_cl_layout;
+
+static void cr_obj_put(uint64_t h, VkFormat format, VkSampleCountFlagBits samples) {
+    cr_obj* o = malloc(sizeof *o);
+    if (!o) return;
+    o->h = h; o->format = format; o->samples = samples;
+    pthread_mutex_lock(&cr_mu);
+    o->next = cr_objs[CR_SLOT(h)]; cr_objs[CR_SLOT(h)] = o;
+    pthread_mutex_unlock(&cr_mu);
+}
+/* unknown handles (swapchain images) are single sampled */
+static cr_obj cr_obj_get(uint64_t h) {
+    cr_obj out = { h, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT, NULL };
+    pthread_mutex_lock(&cr_mu);
+    for (cr_obj* o = cr_objs[CR_SLOT(h)]; o; o = o->next)
+        if (o->h == h) { out = *o; break; }
+    pthread_mutex_unlock(&cr_mu);
+    return out;
+}
+static void cr_obj_del(uint64_t h) {
+    pthread_mutex_lock(&cr_mu);
+    for (cr_obj** p = &cr_objs[CR_SLOT(h)]; *p; p = &(*p)->next)
+        if ((*p)->h == h) { cr_obj* o = *p; *p = o->next; free(o); break; }
+    pthread_mutex_unlock(&cr_mu);
+}
+static VkResult VKAPI_CALL wsi_cr_CreateImage(VkDevice d, const VkImageCreateInfo* ci,
+        const VkAllocationCallbacks* a, VkImage* out) {
+    CR_FN(vkCreateImage);
+    VkResult r = vkCreateImage_(d, ci, a, out);
+    if (!r) cr_obj_put((uint64_t)*out, ci->format, ci->samples);
+    return r;
+}
+static void VKAPI_CALL wsi_cr_DestroyImage(VkDevice d, VkImage img, const VkAllocationCallbacks* a) {
+    CR_FN(vkDestroyImage);
+    if (img) cr_obj_del((uint64_t)img);
+    vkDestroyImage_(d, img, a);
+}
+static VkResult VKAPI_CALL wsi_cr_CreateImageView(VkDevice d, const VkImageViewCreateInfo* ci,
+        const VkAllocationCallbacks* a, VkImageView* out) {
+    CR_FN(vkCreateImageView);
+    VkResult r = vkCreateImageView_(d, ci, a, out);
+    if (!r) cr_obj_put((uint64_t)*out, ci->format, cr_obj_get((uint64_t)ci->image).samples);
+    return r;
+}
+static void VKAPI_CALL wsi_cr_DestroyImageView(VkDevice d, VkImageView v, const VkAllocationCallbacks* a) {
+    CR_FN(vkDestroyImageView);
+    if (v) cr_obj_del((uint64_t)v);
+    vkDestroyImageView_(d, v, a);
+}
+
+static VkFormat cr_view(const VkRenderingAttachmentInfoKHR* at, cr_sub* k) {
+    if (!at || !at->imageView) return VK_FORMAT_UNDEFINED;
+    cr_obj o = cr_obj_get((uint64_t)at->imageView);
+    if (o.format) k->samples = o.samples;
+    return o.format;
+}
+static void cr_dynamic_begin(void* cb_state, const VkRenderingInfoKHR* ri) {
+    cr_cb* s = cb_state;
+    if (!s) return;
+    memset(&s->dyn, 0, sizeof s->dyn);
+    s->dyn.samples = VK_SAMPLE_COUNT_1_BIT;
+    s->dyn.ncolor = ri->colorAttachmentCount;
+    s->dyn.view_mask = ri->viewMask;
+    for (uint32_t i = 0; i < ri->colorAttachmentCount && i < 4; i++)
+        s->dyn.color[i] = cr_view(&ri->pColorAttachments[i], &s->dyn);
+    s->dyn.ds = cr_view(ri->pDepthAttachment, &s->dyn);
+    s->dyn.stencil = cr_view(ri->pStencilAttachment, &s->dyn);
+    s->dynamic = 1;
+}
 
 static void cr_rp_add(cr_rp* r) {
     pthread_mutex_lock(&cr_mu);
@@ -109,7 +180,8 @@ static VkPipeline cr_clear_pipe(VkRenderPass rp, uint32_t sub, const cr_sub* s, 
     VkPipeline out = VK_NULL_HANDLE;
     pthread_mutex_lock(&cr_mu);
     for (cr_clp* c = cr_clps; c; c = c->next)
-        if (c->rp == rp && c->sub == sub && c->color == color && c->aspects == aspects) { out = c->pipe; break; }
+        if (c->rp == rp && c->sub == sub && c->color == color && c->aspects == aspects &&
+            !memcmp(&c->key, s, sizeof *s)) { out = c->pipe; break; }
     pthread_mutex_unlock(&cr_mu);
     if (out) return out;
 
@@ -172,6 +244,15 @@ static VkPipeline cr_clear_pipe(VkRenderPass rp, uint32_t sub, const cr_sub* s, 
     gp.pViewportState = &vp; gp.pRasterizationState = &rs; gp.pMultisampleState = &ms;
     gp.pDepthStencilState = &ds; gp.pColorBlendState = &cb; gp.pDynamicState = &dy;
     gp.layout = cr_cl_layout; gp.renderPass = rp; gp.subpass = sub;
+    VkPipelineRenderingCreateInfoKHR pr = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR };
+    if (!rp) {   /* dynamic rendering, native or emulated below us */
+        pr.viewMask = s->view_mask;
+        pr.colorAttachmentCount = s->ncolor;
+        pr.pColorAttachmentFormats = s->color;
+        pr.depthAttachmentFormat = s->ds;
+        pr.stencilAttachmentFormat = s->stencil;
+        gp.pNext = &pr;
+    }
     if (vkCreateGraphicsPipelines_(cr_dev, VK_NULL_HANDLE, 1, &gp, NULL, &out)) out = VK_NULL_HANDLE;
     vkDestroyShaderModule_(cr_dev, vs, NULL);
     vkDestroyShaderModule_(cr_dev, fs, NULL);
@@ -179,6 +260,7 @@ static VkPipeline cr_clear_pipe(VkRenderPass rp, uint32_t sub, const cr_sub* s, 
     cr_clp* c = out ? calloc(1, sizeof *c) : NULL;
     if (c) {
         c->rp = rp; c->sub = sub; c->color = color; c->aspects = aspects; c->pipe = out;
+        memcpy(&c->key, s, sizeof *s);
         pthread_mutex_lock(&cr_mu);
         c->next = cr_clps; cr_clps = c;
         pthread_mutex_unlock(&cr_mu);
@@ -196,7 +278,7 @@ static int cr_blendable(VkFormat f) {
 
 /* returns 0 if the clear has to be done as the app asked */
 static int cr_clear(cr_cb* s, uint32_t na, const VkClearAttachment* at, uint32_t nr, const VkClearRect* rects) {
-    const cr_sub* sub = s->rp ? cr_rp_sub(s->rp, s->subpass) : NULL;
+    const cr_sub* sub = s->rp ? cr_rp_sub(s->rp, s->subpass) : s->dynamic ? &s->dyn : NULL;
     if (!sub || sub->ncolor > 4 || !s->count || na > 8 || (uint64_t)na * nr > s->cap - s->count[0]) return 0;
     VkPipeline pipe[8];
     for (uint32_t r = 0; r < nr; r++)
@@ -209,7 +291,8 @@ static int cr_clear(cr_cb* s, uint32_t na, const VkClearAttachment* at, uint32_t
             if (!cr_blendable(sub->color[k])) return 0;
             pipe[a] = cr_clear_pipe(s->rp, s->subpass, sub, (int)k, at[a].aspectMask);
         } else {
-            if (!sub->ds) continue;
+            if (s->rp ? !sub->ds : !(((at[a].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) && sub->ds) ||
+                                    ((at[a].aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) && sub->stencil))) continue;
             pipe[a] = cr_clear_pipe(s->rp, s->subpass, sub, -1, at[a].aspectMask);
         }
         if (!pipe[a]) return 0;
