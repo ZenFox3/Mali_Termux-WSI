@@ -21,7 +21,7 @@ BIN      ?= $PREFIX/bin
 # ---- Vulkan ----
 VK_DIR  := API/Vulkan
 VK_SRC  := $(VK_DIR)/Scripts/libvulkan.c
-VK_DEPS := $(wildcard $(VK_DIR)/Include/*)
+VK_DEPS := $(wildcard $(VK_DIR)/Include/* $(VK_DIR)/Extensions/Scripts/*)
 VK_OUT  := $(BUILD)/libvulkan.so.1
 VK_WL_SRC := $(BUILD)/wayland/linux-dmabuf-protocol.c
 VK_WL_HDR := $(BUILD)/wayland/linux-dmabuf-client.h

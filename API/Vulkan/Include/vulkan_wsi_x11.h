@@ -2604,6 +2604,7 @@ static wsi_drm_ids_fn wsi_drm_ids_sym(void) {
 
 #include "../Extensions/Scripts/vk_synchronization2.h"
 #include "../Extensions/Scripts/vk_maintenance4.h"
+#include "../Extensions/Scripts/vk_maintenance5.h"
 #include "../Extensions/Scripts/vk_dynamic_rendering.h"
 #include "../Extensions/Scripts/vk_multi_viewport.h"
 #include "../Extensions/Scripts/vk_clip_distance.h"
@@ -2720,7 +2721,7 @@ static VkResult VKAPI_CALL wsi_EnumerateDeviceExtensionProperties(VkPhysicalDevi
     if (!rl) return VK_ERROR_OUT_OF_HOST_MEMORY;
     r = real(pd, NULL, &nr, rl);
     if (!r) {
-        VkExtensionProperties adv[WSI_N(wsi_adv_dev) + 8];
+        VkExtensionProperties adv[WSI_N(wsi_adv_dev) + 12];
         size_t na = WSI_N(wsi_adv_dev);
         memcpy(adv, wsi_adv_dev, sizeof wsi_adv_dev);
         if (wsi_drm_ids_sym()) {
@@ -2743,6 +2744,10 @@ static VkResult VKAPI_CALL wsi_EnumerateDeviceExtensionProperties(VkPhysicalDevi
         if (wsi_m4_can(pd)) {
             VkExtensionProperties m4 = { "VK_KHR_maintenance4", 2 };
             adv[na++] = m4;
+        }
+        if (wsi_m5_can(pd)) {
+            VkExtensionProperties m5 = { "VK_KHR_maintenance5", 1 };
+            adv[na++] = m5;
         }
         if (wsi_rb2_can(pd)) {
             VkExtensionProperties re = { RB2_EXT, 1 }, rk = { RB2_KHR, 1 };
@@ -4803,6 +4808,10 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
             wsi_m4_on = 1;
             continue;
         }
+        if (!strcmp(name, "VK_KHR_maintenance5") && wsi_m5_can(pd)) {
+            wsi_m5_on = 1;
+            continue;
+        }
         if ((!strcmp(name, RB2_EXT) || !strcmp(name, RB2_KHR)) && wsi_rb2_can(pd)) {
             if (wsi_rb2_wants_null(ci)) wsi_rb2_on = 1;
             continue;
@@ -5167,6 +5176,10 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceFeatures2(VkPhysicalDevice pd,
         for (VkBaseOutStructure* p = (VkBaseOutStructure*)f->pNext; p; p = p->pNext)
             if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES_KHR)
                 ((VkPhysicalDeviceMaintenance4FeaturesKHR*)p)->maintenance4 = VK_TRUE;
+    if (wsi_m5_can(pd))
+        for (VkBaseOutStructure* p = (VkBaseOutStructure*)f->pNext; p; p = p->pNext)
+            if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR)
+                ((VkPhysicalDeviceMaintenance5FeaturesKHR*)p)->maintenance5 = VK_TRUE;
     if (wsi_dr_probe(pd))
         for (VkBaseOutStructure* p = (VkBaseOutStructure*)f->pNext; p; p = p->pNext)
             if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR)
@@ -5228,6 +5241,18 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceProperties2(VkPhysicalDevice pd,
         for (VkBaseOutStructure* q = (VkBaseOutStructure*)p->pNext; q; q = q->pNext)
             if (q->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES_KHR)
                 ((VkPhysicalDeviceMaintenance4PropertiesKHR*)q)->maxBufferSize = 1u << 30;
+
+    if (wsi_m5_can(pd))
+        for (VkBaseOutStructure* q = (VkBaseOutStructure*)p->pNext; q; q = q->pNext)
+            if (q->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES_KHR) {
+                VkPhysicalDeviceMaintenance5PropertiesKHR* m = (VkPhysicalDeviceMaintenance5PropertiesKHR*)q;
+                m->earlyFragmentMultisampleCoverageAfterSampleCounting = VK_FALSE;
+                m->earlyFragmentSampleMaskTestBeforeSampleCounting = VK_FALSE;
+                m->depthStencilSwizzleOneSupport = VK_FALSE;
+                m->polygonModePointSize = VK_FALSE;
+                m->nonStrictSinglePixelWideLinesUseParallelogram = VK_FALSE;
+                m->nonStrictWideLinesUseParallelogram = VK_FALSE;
+            }
 
     wsi_drm_ids_fn ids = wsi_drm_ids_sym();
     if (!ids) return;
@@ -6188,7 +6213,7 @@ static PFN_vkVoidFunction wsi_rb2_next(VkDevice d, const char* n) {
     return f ? f : wsi_core_gdpa(d, n);
 }
 
-static PFN_vkVoidFunction VKAPI_CALL wsi_gipa(VkInstance i, const char* n) {
+static PFN_vkVoidFunction VKAPI_CALL wsi_gipa_base(VkInstance i, const char* n) {
     if (!n) return NULL;
     { PFN_vkVoidFunction s = wsi_spv_lookup(n); if (s) return s; }
     if (getenv("WSI_HIDE_NONCOHERENT") && !strcmp(n, "vkGetPhysicalDeviceMemoryProperties"))
@@ -6216,7 +6241,7 @@ static PFN_vkVoidFunction VKAPI_CALL wsi_gipa(VkInstance i, const char* n) {
     return wsi_core_gipa(i, n);
 }
 
-static PFN_vkVoidFunction VKAPI_CALL wsi_gdpa(VkDevice d, const char* n) {
+static PFN_vkVoidFunction VKAPI_CALL wsi_gdpa_base(VkDevice d, const char* n) {
     if (!n) return NULL;
     { PFN_vkVoidFunction s = wsi_spv_lookup(n); if (s) return s; }
     { PFN_vkVoidFunction b = wsi_rb2_lookup(d, n); if (b) return b; }
@@ -6232,6 +6257,18 @@ static PFN_vkVoidFunction VKAPI_CALL wsi_gdpa(VkDevice d, const char* n) {
     { PFN_vkVoidFunction b = wsi_s2_lookup(n); if (b) return b; }
     if (g_nly && d && g_ly[0].gdpa) { PFN_vkVoidFunction f = g_ly[0].gdpa(d, n); if (f) return f; }
     return wsi_core_gdpa(d, n);
+}
+
+static PFN_vkVoidFunction VKAPI_CALL wsi_gipa(VkInstance i, const char* n) {
+    if (!n) return NULL;
+    PFN_vkVoidFunction f = wsi_m5_lookup(VK_NULL_HANDLE, n);
+    return f ? f : wsi_gipa_base(i, n);
+}
+
+static PFN_vkVoidFunction VKAPI_CALL wsi_gdpa(VkDevice d, const char* n) {
+    if (!n) return NULL;
+    PFN_vkVoidFunction f = wsi_m5_lookup(d, n);
+    return f ? f : wsi_gdpa_base(d, n);
 }
 
 #define WSI_LD(n) do { PFN_vkGetDeviceProcAddr real_gdpa = wsi_real_gdpa_get(); \
