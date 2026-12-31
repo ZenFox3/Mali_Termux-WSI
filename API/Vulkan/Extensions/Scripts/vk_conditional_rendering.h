@@ -642,6 +642,26 @@ static void VKAPI_CALL wsi_cr_CmdBeginRenderingKHR(VkCommandBuffer cb, const VkR
     vkCmdBeginRenderingKHR_(cb, i);
 }
 
+/* there is no indirect dispatch with a base, so only base 0 can be made conditional */
+#define CR_BASE(f)                                                                         \
+static void VKAPI_CALL wsi_cr_##f(VkCommandBuffer cb, uint32_t bx, uint32_t by,           \
+        uint32_t bz, uint32_t x, uint32_t y, uint32_t z) {                                 \
+    CR_FN(vk##f);                                                                          \
+    cr_cb* s = cr_find(cb);                                                                \
+    if (s && s->active) {                                                                  \
+        if (!(bx | by | bz)) {                                                             \
+            uint32_t args[3] = { x, y, z };                                                \
+            cr_dispatch(s, args, VK_NULL_HANDLE, 0);                                       \
+            return;                                                                        \
+        }                                                                                  \
+        static int warned;                                                                 \
+        if (!warned++) fprintf(stderr, "vulkan_warning:: dispatch with a base is not conditional\n"); \
+    }                                                                                      \
+    vk##f##_(cb, bx, by, bz, x, y, z);                                                     \
+}
+CR_BASE(CmdDispatchBase)
+CR_BASE(CmdDispatchBaseKHR)
+
 static PFN_vkVoidFunction wsi_cr_lookup(VkDevice d, const char* n) {
     if (!wsi_cr_on) return NULL;
     if (d) cr_dev = d;
@@ -662,6 +682,7 @@ static PFN_vkVoidFunction wsi_cr_lookup(VkDevice d, const char* n) {
     CR(CmdBeginRenderPass); CR(CmdBeginRenderPass2); CR(CmdBeginRenderPass2KHR);
     CR(CmdEndRenderPass); CR(CmdEndRenderPass2); CR(CmdEndRenderPass2KHR);
     CR(CmdBeginRenderingKHR); CR(CmdEndRenderingKHR); CR(CmdPipelineBarrier2KHR);
+    CR(CmdDispatchBase); CR(CmdDispatchBaseKHR);
 #undef CR
     return NULL;
 }
