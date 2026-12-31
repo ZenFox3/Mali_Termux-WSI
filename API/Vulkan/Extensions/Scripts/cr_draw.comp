@@ -1,0 +1,10 @@
+#version 450
+layout(local_size_x = 1) in;
+/* e[]: 6 words per draw: the indirect command (word 1 = instanceCount), then the app's instanceCount */
+layout(set = 0, binding = 0) buffer Draws { uint count, inverted, index, pad; uint e[]; };
+layout(set = 0, binding = 1) readonly buffer Cond { uint value[]; };
+void main() {
+    bool run = (value[index] != 0u) != (inverted != 0u);
+    for (uint i = 0u; i < count; i++)
+        e[i * 6u + 1u] = run ? e[i * 6u + 5u] : 0u;
+}

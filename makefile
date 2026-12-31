@@ -25,7 +25,7 @@ VK_DEPS := $(wildcard $(VK_DIR)/Include/* $(VK_DIR)/Extensions/Scripts/*)
 VK_OUT  := $(BUILD)/libvulkan.so.1
 VK_WL_SRC := $(BUILD)/wayland/linux-dmabuf-protocol.c
 VK_WL_HDR := $(BUILD)/wayland/linux-dmabuf-client.h
-VK_CFLAGS := -I$(BUILD)/wayland
+VK_CFLAGS := -I$(BUILD)/wayland -I$(BUILD)/vk
 VK_LIBS := -lxcb -lxcb-dri3 -lxcb-present -ldl -lpthread -lxcb-shm -lwayland-client
 
 # BCn texture emulation (compute shaders): C++ part linked into libvulkan.so
@@ -281,7 +281,11 @@ $(VK_BC_OBJ): $(VK_BC_SRC) $(VK_BC_HDRS) $(VK_BC_SPV_H)
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $(VK_CXXFLAGS) -DVKDT_EMBEDDED_SPV -I$(BUILD)/vk -c $< -o $@
 
-$(VK_OUT): $(VK_SRC) $(VK_DEPS) $(VK_WL_SRC) $(VK_WL_HDR) $(VK_BC_OBJ)
+$(BUILD)/vk/cr_%.inc: API/Vulkan/Extensions/Scripts/cr_%.comp
+	@mkdir -p $(BUILD)/vk
+	$(or $(GLSLC),glslc) -mfmt=c $< -o $@
+
+$(VK_OUT): $(BUILD)/vk/cr_select.inc $(BUILD)/vk/cr_draw.inc $(VK_SRC) $(VK_DEPS) $(VK_WL_SRC) $(VK_WL_HDR) $(VK_BC_OBJ)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(VK_CFLAGS) $(VK_FLAGS) -shared -Wl,-soname,libvulkan.so.1 \
 		$(VK_SRC) $(VK_WL_SRC) $(VK_BC_OBJ) -o $@ $(LDFLAGS) $(VK_LIBS)
