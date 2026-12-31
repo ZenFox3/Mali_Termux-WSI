@@ -8,11 +8,13 @@ libvulkan.so.1 replacement: applications linking with -lvulkan find all symbols 
      sh gen_shim.sh $PREFIX/include > vulkan_calls.inc
      LD_LIBRARY_PATH=<path_to_libvulkan.so.1> vulkaninfo --summary
    Without Xlib: remove -DWSI_XLIB, -lX11, -lX11-xcb.
-   Env vars: MALI_ICD_LIB (driver path), WSI_CPU=1, WSI_SYNC=1, WSI_PRESENT=1. */
+   Env vars: MALI_ICD_LIB (driver path), WSI_CPU=1, WSI_SYNC=1, WSI_PRESENT=1.
+   Debug: VK_SHIM_TRACE=1, VK_SHIM_CHECK=1|strict (see vk_shim_check.h). */
 #ifndef __aarch64__
 #error "Stubs are written specifically for AArch64"
 #endif
 #include "../Include/vulkan_wsi_x11.h"
+#include "../Include/vk_shim_check.h"
 #include <signal.h>
 #include <ucontext.h>
 
@@ -81,16 +83,35 @@ static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 static int            g_ok;
 static int            g_trace; /* VK_SHIM_TRACE=1 */
 
+/* Seen on Mali-G52: vkGetDeviceQueue2 gives a NULL queue while vkGetDeviceQueue
+   works. With flags == 0 both name the same queue, so fall back. */
+static PFN_vkGetDeviceQueue  g_gdq;
+static PFN_vkGetDeviceQueue2 g_gdq2;
+
+static VKAPI_ATTR void VKAPI_CALL q2_GetDeviceQueue2(VkDevice d, const VkDeviceQueueInfo2* info,
+                                                     VkQueue* q) {
+    *q = VK_NULL_HANDLE;
+    g_gdq2(d, info, q);
+    if (!*q && !info->flags && g_gdq)
+        g_gdq(d, info->queueFamilyIndex, info->queueIndex, q);
+}
+
+static PFN_vkVoidFunction q2_wrap(const char* n, PFN_vkVoidFunction f) {
+    if (!f || strcmp(n, "vkGetDeviceQueue2")) return f;
+    if (f != (PFN_vkVoidFunction)q2_GetDeviceQueue2) g_gdq2 = (PFN_vkGetDeviceQueue2)f;
+    return (PFN_vkVoidFunction)q2_GetDeviceQueue2;
+}
+
 static void fill_gipa(VkInstance inst) {
     for (size_t i = 0; i < NF; i++) {
-        PFN_vkVoidFunction p = wsi_gipa(inst, g_names[i]);
+        PFN_vkVoidFunction p = chk_wrap(g_names[i], q2_wrap(g_names[i], wsi_gipa(inst, g_names[i])));
         if (p) __atomic_store_n(&g_tab[i], (void*)p, __ATOMIC_RELEASE);
     }
 }
 
 static void fill_gdpa(VkDevice dev) {
     for (size_t i = 0; i < NF; i++) {
-        PFN_vkVoidFunction p = wsi_gdpa(dev, g_names[i]);
+        PFN_vkVoidFunction p = chk_wrap(g_names[i], q2_wrap(g_names[i], wsi_gdpa(dev, g_names[i])));
         if (p) __atomic_store_n(&g_tab[i], (void*)p, __ATOMIC_RELEASE);
     }
 }
@@ -117,6 +138,7 @@ static void segv_handler(int sig, siginfo_t* si, void* ctx) {
 
 static void shim_init_once(void) {
     g_trace = getenv("VK_SHIM_TRACE") != NULL;
+    chk_init();
     if (g_trace) {
         struct sigaction sa;
         memset(&sa, 0, sizeof sa);
@@ -152,9 +174,10 @@ EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInf
         const VkAllocationCallbacks* a, VkInstance* out) {
     shim_init();
     if (!g_ok) return VK_ERROR_INITIALIZATION_FAILED;
+    chk_instance(ci);
     VkResult r = wsi_CreateInstance(ci, a, out);
     if (!r) fill_gipa(*out);
-    if (g_trace) fprintf(stderr, "vulkan-shim: vkCreateInstance = %d\n", r);
+    if (g_trace || (chk_mode && r)) fprintf(stderr, "vulkan-shim: vkCreateInstance = %d\n", r);
     return r;
 }
 
@@ -162,9 +185,12 @@ EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice pd,
         const VkDeviceCreateInfo* ci, const VkAllocationCallbacks* a, VkDevice* out) {
     shim_init();
     if (!g_ok) return VK_ERROR_INITIALIZATION_FAILED;
+    chk_device(ci);
     VkResult r = wsi_CreateDevice(pd, ci, a, out);
+    if (r == VK_SUCCESS)
+        g_gdq = (PFN_vkGetDeviceQueue)wsi_gdpa(*out, "vkGetDeviceQueue");
     if (!r) fill_gdpa(*out);
-    if (g_trace) fprintf(stderr, "vulkan-shim: vkCreateDevice = %d\n", r);
+    if (g_trace || (chk_mode && r)) fprintf(stderr, "vulkan-shim: vkCreateDevice = %d\n", r);
     return r;
 }
 
@@ -184,12 +210,12 @@ EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance
     if (!strcmp(n, "vkCreateDevice"))   return trace_pa("GIPA", n, (PFN_vkVoidFunction)vkCreateDevice);
     if (!strcmp(n, "vkGetDeviceProcAddr"))   return trace_pa("GIPA", n, (PFN_vkVoidFunction)vkGetDeviceProcAddr);
     if (!strcmp(n, "vkGetInstanceProcAddr")) return trace_pa("GIPA", n, (PFN_vkVoidFunction)vkGetInstanceProcAddr);
-    return trace_pa("GIPA", n, wsi_gipa(i, n));
+    return trace_pa("GIPA", n, chk_wrap(n, q2_wrap(n, wsi_gipa(i, n))));
 }
 
 EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice d, const char* n) {
     shim_init();
     if (!g_ok || !n) return NULL;
     if (!strcmp(n, "vkGetDeviceProcAddr")) return trace_pa("GDPA", n, (PFN_vkVoidFunction)vkGetDeviceProcAddr);
-    return trace_pa("GDPA", n, wsi_gdpa(d, n));
+    return trace_pa("GDPA", n, chk_wrap(n, q2_wrap(n, wsi_gdpa(d, n))));
 }
