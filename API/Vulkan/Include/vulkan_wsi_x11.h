@@ -2617,6 +2617,7 @@ static wsi_drm_ids_fn wsi_drm_ids_sym(void) {
 #include "../Extensions/Scripts/vk_line_stipple.h"
 #include "../Extensions/Scripts/vk_alpha_to_one.h"
 #include "../Extensions/Scripts/vk_depth_clamp.h"
+#include "../Extensions/Scripts/vk_a2rgb10.h"
 #include "../Extensions/Scripts/vk_attr_divisor.h"
 
 static const VkExtensionProperties wsi_adv_inst[] = {
@@ -2987,6 +2988,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceFormatProperties(VkPhysicalDevice pd
         g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFormatProperties");
     if (real) real(pd, fmt, p); else memset(p, 0, sizeof *p);
     if (vkdtc_available() && vkdtc_is_bc(fmt)) vkdtc_patch_format_props(fmt, p);
+    wsi_af_format_props(pd, fmt, p);
 }
 
 static void VKAPI_CALL wsi_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice pd, VkFormat fmt,
@@ -2998,6 +3000,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice p
         g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFormatProperties2KHR");
     if (real) real(pd, fmt, p); else memset(&p->formatProperties, 0, sizeof p->formatProperties);
     if (vkdtc_available() && vkdtc_is_bc(fmt)) vkdtc_patch_format_props(fmt, &p->formatProperties);
+    wsi_af_format_props(pd, fmt, &p->formatProperties);
 }
 
 static VkResult VKAPI_CALL wsi_GetPhysicalDeviceImageFormatProperties(VkPhysicalDevice pd, VkFormat fmt,
@@ -4801,6 +4804,7 @@ static VkResult wsi_device_created(VkPhysicalDevice pd, const VkDeviceCreateInfo
     wsi_bc_device_created(dev);
     wsi_rb2_device_created(dev);
     if (wsi_vd_on) wsi_vd_device(dev);
+    wsi_af_emu = wsi_af_mask(pd);
     return VK_SUCCESS;
 }
 

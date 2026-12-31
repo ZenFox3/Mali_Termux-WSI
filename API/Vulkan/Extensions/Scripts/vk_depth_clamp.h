@@ -10,6 +10,9 @@
 #include "vk_depth_clamp_spirv.h"
 
 static int wsi_dc_on;
+static int wsi_af_emu;   /* vk_a2rgb10.h: it shares the module copies kept here */
+static VkResult VKAPI_CALL wsi_af_CreateGraphicsPipelines(VkDevice, VkPipelineCache, uint32_t,
+    const VkGraphicsPipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline*);
 typedef struct dc_mod { VkShaderModule h; uint32_t* code; size_t len; struct dc_mod* next; } dc_mod;
 static dc_mod* dc_mods;
 static pthread_mutex_t dc_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -165,10 +168,17 @@ static VkResult VKAPI_CALL wsi_dc_CreateGraphicsPipelines(VkDevice d, VkPipeline
 }
 
 static PFN_vkVoidFunction wsi_dc_lookup(const char* n) {
-    if (!wsi_dc_on) return NULL;
+    if (!wsi_dc_on && !wsi_af_emu) return NULL;
+    if (wsi_af_emu && !strcmp(n, "vkCreateGraphicsPipelines"))
+        return (PFN_vkVoidFunction)wsi_af_CreateGraphicsPipelines;
 #define DC(f) if (!strcmp(n, "vk" #f)) return (PFN_vkVoidFunction)wsi_dc_##f
     DC(CreateShaderModule); DC(DestroyShaderModule); DC(CreateGraphicsPipelines);
 #undef DC
     return NULL;
+}
+static PFN_vkVoidFunction wsi_af_next(VkDevice d, const char* n) {
+    if (!strcmp(n, "vkCreateShaderModule")) return (PFN_vkVoidFunction)wsi_dc_CreateShaderModule;
+    if (!strcmp(n, "vkDestroyShaderModule")) return (PFN_vkVoidFunction)wsi_dc_DestroyShaderModule;
+    return wsi_below_dc_lookup(d, n);
 }
 #endif
