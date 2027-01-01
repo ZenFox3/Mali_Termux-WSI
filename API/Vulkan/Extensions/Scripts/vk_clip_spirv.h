@@ -36,7 +36,7 @@ static uint32_t cd_find(const uint32_t* code, size_t len, uint32_t op, uint32_t 
 
 /* builtin: 3 = ClipDistance, 4 = CullDistance (vertex only, see vk_fill_spirv.h).
  * Returns NULL if unsupported or (vertex) if the shader has no such builtin, or
- * declares CullDistance in gl_PerVertex without ever accessing it.
+ * declares the builtin in gl_PerVertex without ever accessing it.
  * frag: code may be NULL, which builds a discard-only shader (depth-only passes). */
 static uint32_t* wsi_clip_rewrite(const uint32_t* code, size_t len, const char* entry,
                                   int frag, uint32_t base, uint32_t builtin,
@@ -92,7 +92,7 @@ static uint32_t* wsi_clip_rewrite(const uint32_t* code, size_t len, const char* 
         count = def[at[3]][3];
         if (!count || count > 8) goto fail;
     } else if (!frag) goto fail;
-    if (builtin == 4 && var && in_block) {          /* unused member: no geometry shader */
+    if (!frag && var && in_block) {                 /* declared but unused: leave the shader alone */
         int used = 0;
         FS_EACH(i) {
             const uint32_t* in = code + i;

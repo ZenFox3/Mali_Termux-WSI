@@ -80,7 +80,7 @@ static VkShaderModule fm_make_gs(VkDevice d, VkShaderModule vs, const char* entr
     VkShaderModuleCreateInfo ci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
     ci.codeSize = len * 4;
     ci.pCode = gs;
-    PFN_vkCreateShaderModule mk = (PFN_vkCreateShaderModule)g_real_gipa(g_c->inst, "vkCreateShaderModule");
+    PFN_vkCreateShaderModule mk = (PFN_vkCreateShaderModule)fm_next("vkCreateShaderModule");
     VkShaderModule out = VK_NULL_HANDLE;
     if (mk(d, &ci, NULL, &out)) out = VK_NULL_HANDLE;
     free(gs);
@@ -138,7 +138,7 @@ static VkResult VKAPI_CALL wsi_fm_CreateGraphicsPipelines(VkDevice d, VkPipeline
     }
     VkResult r = next(d, cache, n, ci, a, out);
     PFN_vkDestroyShaderModule drop =
-        (PFN_vkDestroyShaderModule)g_real_gipa(g_c->inst, "vkDestroyShaderModule");
+        (PFN_vkDestroyShaderModule)fm_next("vkDestroyShaderModule");
     for (uint32_t i = 0; i < n; i++)
         if (t[i].gs) drop(d, t[i].gs, NULL);
     free(t);

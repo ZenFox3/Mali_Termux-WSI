@@ -433,7 +433,9 @@ static void VKAPI_CALL wsi_dr_DestroyDevice(VkDevice d, const VkAllocationCallba
     next(d, a);
 }
 
-static PFN_vkVoidFunction wsi_dr_lookup(const char* n) {
+static PFN_vkVoidFunction wsi_mvg_lookup(const char* n);   /* vk_multiview_geom_tess.h */
+
+static PFN_vkVoidFunction wsi_dr_own_lookup(const char* n) {
     { PFN_vkVoidFunction m = wsi_m4_lookup(n); if (m) return m; }
     if (!wsi_dr_on) return NULL;
 #define DR(f) if (!strcmp(n, "vk" #f)) return (PFN_vkVoidFunction)wsi_dr_##f
@@ -444,5 +446,10 @@ static PFN_vkVoidFunction wsi_dr_lookup(const char* n) {
     if (!strcmp(n, "vkCmdBeginRenderingKHR")) return (PFN_vkVoidFunction)wsi_dr_CmdBeginRendering;
     if (!strcmp(n, "vkCmdEndRenderingKHR"))   return (PFN_vkVoidFunction)wsi_dr_CmdEndRendering;
     return NULL;
+}
+/* every hook chain ends here: the multiview GS/tess hooks sit just above */
+static PFN_vkVoidFunction wsi_dr_lookup(const char* n) {
+    PFN_vkVoidFunction m = wsi_mvg_lookup(n);
+    return m ? m : wsi_dr_own_lookup(n);
 }
 #endif

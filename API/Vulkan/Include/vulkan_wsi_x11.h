@@ -2647,6 +2647,7 @@ static wsi_drm_ids_fn wsi_drm_ids_sym(void) {
 #include "../Extensions/Scripts/vk_border_swizzle.h"
 #include "../Extensions/Scripts/vk_conditional_rendering.h"
 #include "../Extensions/Scripts/vk_dynamic_rendering.h"
+#include "../Extensions/Scripts/vk_multiview_geom_tess.h"
 #include "../Extensions/Scripts/vk_multi_viewport.h"
 #include "../Extensions/Scripts/vk_clip_distance.h"
 #include "../Extensions/Scripts/vk_fill_mode_non_solid.h"
@@ -5092,6 +5093,23 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
         if (want && wsi_mv_can(pd)) wsi_mv_on = 1;
     }
 
+    /* emulated multiview GS/tess: needs geometryShader on the device */
+    wsi_mvg_on = wsi_mvg_wanted(ci->pNext) && wsi_mvg_can(pd);
+    if (wsi_mvg_on) {
+        VkPhysicalDeviceFeatures2* in_chain = NULL;
+        for (VkBaseOutStructure* p = (VkBaseOutStructure*)c2.pNext; p; p = p->pNext)
+            if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) in_chain = (void*)p;
+        if (in_chain) {
+            if (c2.pNext == &f2) f2.features.geometryShader = VK_TRUE;
+            else in_chain->features.geometryShader = VK_TRUE;
+        } else {
+            if (!c2.pEnabledFeatures) memset(&f1, 0, sizeof f1);
+            else if (c2.pEnabledFeatures != &f1) f1 = *c2.pEnabledFeatures;
+            f1.geometryShader = VK_TRUE;
+            c2.pEnabledFeatures = &f1;
+        }
+    }
+
     /* emulated line stipple: needs geometryShader on the device */
     if (wsi_ln_device(pd, ci->pNext)) {
         wsi_ln_on = 1;
@@ -5227,10 +5245,24 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
     const void* v11_saved = NULL;
     const void** v11_link = wsi_v11_lower(&c2, &v11, &v11_saved);
 
+    /* hide the emulated multiview bits from the driver, restored after the call */
+    VkPhysicalDeviceMultiviewFeatures* mvg_f = NULL;
+    VkBool32 mvg_gs = VK_FALSE, mvg_ts = VK_FALSE;
+    if (wsi_mvg_on)
+        for (VkBaseOutStructure* p = (VkBaseOutStructure*)c2.pNext; p; p = p->pNext)
+            if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES) {
+                mvg_f = (VkPhysicalDeviceMultiviewFeatures*)p;
+                mvg_gs = mvg_f->multiviewGeometryShader;
+                mvg_ts = mvg_f->multiviewTessellationShader;
+                mvg_f->multiviewGeometryShader = mvg_f->multiviewTessellationShader = VK_FALSE;
+            }
+#define MVG_RESTORE() do { if (mvg_f) { mvg_f->multiviewGeometryShader = mvg_gs; \
+        mvg_f->multiviewTessellationShader = mvg_ts; } } while (0)
+
     if (!g_nly) {
         PFN_vkCreateDevice real = (PFN_vkCreateDevice)g_real_gipa(g_c->inst, "vkCreateDevice");
         VkResult r = real(pd, &c2, a, out);
-        if (v11_link) *v11_link = v11_saved;
+        { MVG_RESTORE(); if (v11_link) *v11_link = v11_saved; }
         if (r) {
             fprintf(stderr, "vulkan_error:: vkCreateDevice failed (%d)\n", r);
             return r;
@@ -5265,12 +5297,12 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
 
     PFN_vkCreateDevice headfn = (PFN_vkCreateDevice)g_ly[0].gipa(g_ly_inst, "vkCreateDevice");
     if (!headfn) {
-        if (v11_link) *v11_link = v11_saved;
+        { MVG_RESTORE(); if (v11_link) *v11_link = v11_saved; }
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
     VkResult r = headfn(pd, &c2, a, out);
-    if (v11_link) *v11_link = v11_saved;
+    { MVG_RESTORE(); if (v11_link) *v11_link = v11_saved; }
     if (r) {
         fprintf(stderr, "vulkan_error:: vkCreateDevice failed (%d)\n", r);
         return r;
@@ -5338,6 +5370,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceFeatures2(VkPhysicalDevice pd,
         g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFeatures2KHR");
     if (real) real(pd, f); else memset(&f->features, 0, sizeof f->features);
     wsi_v11_features(real, pd, f->pNext);
+    wsi_mvg_features(pd, f->pNext);
     if (vkdtc_available()) vkdtc_patch_features(&f->features);
     wsi_rb2_features(pd, f->pNext);
     wsi_ln_features(pd, f->pNext);

@@ -402,6 +402,7 @@ Each one is used only if the driver lacks the feature.
 
 | Feature | How | Switch |
 |---|---|---|
+| `multiviewGeometryShader`, `multiviewTessellationShader` | Multiview passes become layered, one pipeline per view, a geometry shader writes `gl_Layer` (`Extensions/Scripts/vk_multiview_geom_tess.h`). Queries in multiview passes are only partly right, no pipeline libraries. Not yet tested on a device. `VK_EMU_MVGT_DUMP=<prefix>` dumps the shaders | On by default, `VK_EMU_MVGT=0` turns it off |
 | `fillModeNonSolid` | A generated geometry shader draws the edges or corners (`Extensions/Scripts/vk_fill_mode_non_solid.h`) | On by default, `VK_EMU_FILL=0` turns it off |
 | `logicOp` (partial) | Fixed-function blending (`Extensions/Scripts/vk_logicop.h`) | On by default, `VK_EMU_LOGICOP=0` turns it off |
 | `shaderClipDistance` | SPIR-V rewrite: distances become varyings, the fragment shader discards (`Extensions/Scripts/vk_clip_distance.h`) | On by default, `VK_EMU_CLIP=0` turns it off |
