@@ -494,6 +494,7 @@ static void tv_apply_levels(unsigned tgt, unsigned orig, int base, int maxl);
 static void dsa_note(unsigned tex, unsigned tgt);
 static int tv_dbg_bind_n;
 GLC void glBindTexture(unsigned target, unsigned tex) {
+    ES_FWD_V(glBindTexture, void (*)(unsigned, unsigned), (target, tex));
     target = t1d(target);                                        /* Convert GL_TEXTURE_1D -> GL_TEXTURE_2D */
     unsigned raw = tex, orig = 0; int base = 0, maxl = -1;
     if (tex) {

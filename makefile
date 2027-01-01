@@ -370,7 +370,7 @@ $(GLES_BCN_OBJ): $(GLES_BCN_SRC) $(GLES_BCN_HDRS)
 
 $(GLES_OUT): $(GLES_SRC) $(GLES_DEPS) $(GLES_EXT_OBJ) $(GLES_BCN_OBJ)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(GLES_CFLAGS) -shared -Wl,-soname,libGLESv2.so $< $(GLES_EXT_OBJ) $(GLES_BCN_OBJ) -o $@ $(LDFLAGS) $(GLES_LIBS)
+	$(CC) $(CFLAGS) $(GLES_CFLAGS) -shared -Wl,-soname,libGLESv2.so -Wl,-Bsymbolic-functions $< $(GLES_EXT_OBJ) $(GLES_BCN_OBJ) -o $@ $(LDFLAGS) $(GLES_LIBS)
 	@if $(NM) -D --undefined-only $@ | grep -E $(GLES_RT_PATTERN) | grep -v -E '__cxa_(atexit|finalize)|@LIBC' | grep -q .; then \
 		echo "error: $@ imports bcn_*/C++ runtime symbols (libc++ would be needed at load time):"; \
 		$(NM) -D --undefined-only $@ | grep -E $(GLES_RT_PATTERN) | grep -v -E '__cxa_(atexit|finalize)|@LIBC'; rm -f $@; exit 1; fi

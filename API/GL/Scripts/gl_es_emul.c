@@ -1201,6 +1201,7 @@ static int cs_gpu(unsigned target, int level, int xo, int yo, int zo, int w, int
 }
 
 GLC void glCompressedTexImage2D(unsigned target, int level, unsigned fmt, int w, int h, int border, int size, const void* data) {
+    ES_FWD_V(glCompressedTexImage2D, void (*)(unsigned, int, unsigned, int, int, int, int, const void*), (target, level, fmt, w, h, border, size, data));
     cs_fmt f; unsigned ifmt, gfmt, gtype; uint8_t* px;
     if (border == 0 && cs_gpu(target, level, 0, 0, 0, w, h, 1, fmt, size, data, 0, 0)) return;
     if (border == 0 && cs_prepare(fmt, w, h, 1, size, data, 0, &f, &ifmt, &gfmt, &gtype, &px)) {
@@ -1214,6 +1215,7 @@ GLC void glCompressedTexImage2D(unsigned target, int level, unsigned fmt, int w,
 }
 
 GLC void glCompressedTexSubImage2D(unsigned target, int level, int xo, int yo, int w, int h, unsigned fmt, int size, const void* data) {
+    ES_FWD_V(glCompressedTexSubImage2D, void (*)(unsigned, int, int, int, int, int, unsigned, int, const void*), (target, level, xo, yo, w, h, fmt, size, data));
     cs_fmt f; unsigned ifmt, gfmt, gtype; uint8_t* px;
     if (cs_gpu(target, level, xo, yo, 0, w, h, 1, fmt, size, data, 1, 0)) return;
     if (cs_prepare(fmt, w, h, 1, size, data, 1, &f, &ifmt, &gfmt, &gtype, &px)) {
@@ -1280,6 +1282,8 @@ static const char** ext_tab = NULL;
 static int ext_n = 0;
 static pthread_mutex_t ext_mu = PTHREAD_MUTEX_INITIALIZER;
 
+#include "gl_zf_desktop.inc"
+
 static void ext_build(void) {
     pthread_mutex_lock(&ext_mu);
     static int ext_g;
@@ -1289,7 +1293,7 @@ static void ext_build(void) {
     }
     int n = 0;
     RP(glGetIntegerv, F_geti)(0x821D, &n);
-    const char** t = malloc(((size_t)n + EMU_ALL + 1) * sizeof *t);
+    const char** t = malloc(((size_t)n + EMU_ALL + ZFD_N + ZFX_MAX + 1) * sizeof *t);
     if (!t) {
         pthread_mutex_unlock(&ext_mu);
         return;
@@ -1302,6 +1306,8 @@ static void ext_build(void) {
     for (int i = 0; i < EMU_N3; i++) {
         if (!ext_hidden(emu_arb3[i])) t[k++] = emu_arb3[i];
     }
+    for (int i = 0; zfd_name(i); i++)
+        if (!ext_hidden(zfd_name(i))) t[k++] = zfd_name(i);
     ext_n = k;
     ext_tab = t;
     ext_g = gl_emu_ver();
@@ -1379,9 +1385,18 @@ static int emu_glsl_list(int g, unsigned index, const char** out) {
 
 /* ===== C) Version and Extensions Query ===== */
 GLC const unsigned char* glGetString(unsigned name) {
+    ES_FWD_R(glGetString, const unsigned char* (*)(unsigned), (name));
     const unsigned char* r = RP(glGetString, F_gstr)(name);
     int ver = emu_ver();
     int g = gl_emu_ver();
+
+    if (r && name == 0x1F03 && zfes_on()) {
+        static char es[16384];
+        size_t end = (size_t)snprintf(es, sizeof es, "%s", (const char*)r);
+        for (int i = 0; zfes_name(i) && end < sizeof es; i++)
+            end += (size_t)snprintf(es + end, sizeof es - end, " %s", zfes_name(i));
+        return (const unsigned char*)es;
+    }
 
     if (!r || ver < 1 || ver > 3) return r;
 
@@ -1424,6 +1439,10 @@ GLC const unsigned char* glGetString(unsigned name) {
                 else
                     for (int i = 0; i < EMU_N3 && n < sizeof ext[ver] - 48; i++)
                         n += (size_t)snprintf(ext[ver] + n, sizeof ext[ver] - n, " %s", emu_arb3[i]);
+
+                size_t end = strlen(ext[ver]);
+                for (int i = 0; zfd_name(i) && end < sizeof ext[ver]; i++)
+                    end += (size_t)snprintf(ext[ver] + end, sizeof ext[ver] - end, " %s", zfd_name(i));
             }
             return (const unsigned char*)ext[ver];
 
@@ -1434,6 +1453,7 @@ GLC const unsigned char* glGetString(unsigned name) {
 
 /* ===== D) Integer Values Query ===== */
 GLC void glGetIntegerv(unsigned pname, int* v) {
+    ES_FWD_V(glGetIntegerv, void (*)(unsigned, int*), (pname, v));
     if (pname == 0x8CA6 || pname == 0x8CAA || pname == 0x8D40) glx_fb_flush_pending();
     if (gl_trace_on()) printf("[trace] glGetIntegerv(0x%x)\n", pname);
     int ver = emu_ver();
@@ -1496,6 +1516,12 @@ GLC void glGetIntegerv(unsigned pname, int* v) {
     }
 
 
+    if (pname == 0x821D && v && zfes_on()) {
+        RP(glGetIntegerv, F_geti)(pname, v);
+        *v += zfes_count();
+        return;
+    }
+
     int gg = gl_emu_ver();
     if (ver == 3 && pname == 0x82E9 && gg >= 43 && gg != 121) { *v = emu_glsl_list(gg, 0, NULL); return; }
     if (ver >= 1 && pname == 0x821B) { *v = gg == 121 ? 1 : gg / 10; return; }
@@ -1525,7 +1551,7 @@ GLC void glGetIntegerv(unsigned pname, int* v) {
             }
             int n = 0;
             RP(glGetIntegerv, F_geti)(0x821D, &n);
-            *v = n + EMU_N3;
+            *v = n + EMU_N3 + zfd_count();
             return;
         }
 
@@ -1595,6 +1621,7 @@ GLC void glGetIntegerv(unsigned pname, int* v) {
 }
 
 GLC const unsigned char* glGetStringi(unsigned name, unsigned index) {
+    ES_FWD_R(glGetStringi, const unsigned char* (*)(unsigned, unsigned), (name, index));
     if (gl_trace_on() && index == 0) printf("[trace] glGetStringi(0x%x, 0..)\n", name);
     if (name == 0x8B8C && emu_ver() == 3 && gl_emu_ver() >= 43 && gl_emu_ver() != 121) {
         const char* v = NULL;
@@ -1610,8 +1637,14 @@ GLC const unsigned char* glGetStringi(unsigned name, unsigned index) {
         RP(glGetIntegerv, F_geti)(0x821D, &n);
         if (index >= (unsigned)n) {
             unsigned k = index - (unsigned)n;
-            return k < (unsigned)EMU_N3 ? (const unsigned char*)emu_arb3[k] : NULL;
+            return k < (unsigned)EMU_N3 ? (const unsigned char*)emu_arb3[k]
+                                       : (const unsigned char*)zfd_name((int)(k - EMU_N3));
         }
+    }
+    if (name == 0x1F03 && zfes_on()) {
+        int n = 0;
+        RP(glGetIntegerv, F_geti)(0x821D, &n);
+        if (index >= (unsigned)n) return (const unsigned char*)zfes_name((int)(index - (unsigned)n));
     }
     return RP(glGetStringi, F_gstri)(name, index);
 }
@@ -6820,8 +6853,12 @@ typedef void (*T1_cti2)(unsigned, int, unsigned, int, int, int, int, int);
 typedef void (*T1_ctsi2)(unsigned, int, int, int, int, int, int, int);
 typedef void (*T1_ts2)(unsigned, int, unsigned, int, int);
 
-GLC void glTexParameteri(unsigned t, unsigned p, int v)           { if (p == 0x9580) return; RP(glTexParameteri, T1_pi)(t1d(t), p, v); }
-GLC void glTexParameterf(unsigned t, unsigned p, float v)         { if (p == 0x9580) return; RP(glTexParameterf, T1_pf)(t1d(t), p, v); }
+GLC void glTexParameteri(unsigned t, unsigned p, int v)           {
+    ES_FWD_V(glTexParameteri, void (*)(unsigned, unsigned, int), (t, p, v));
+    if (p == 0x9580) return; RP(glTexParameteri, T1_pi)(t1d(t), p, v); }
+GLC void glTexParameterf(unsigned t, unsigned p, float v)         {
+    ES_FWD_V(glTexParameterf, void (*)(unsigned, unsigned, float), (t, p, v));
+    if (p == 0x9580) return; RP(glTexParameterf, T1_pf)(t1d(t), p, v); }
 GLC void glTexParameteriv(unsigned t, unsigned p, const int* v) {
     if (p == 0x9580) return;
     if (p == 0x8E46) {                                   /* SWIZZLE_RGBA -> R,G,B,A separated */
@@ -6831,7 +6868,9 @@ GLC void glTexParameteriv(unsigned t, unsigned p, const int* v) {
     RP(glTexParameteriv, T1_piv)(t1d(t), p, v);
 }
 GLC void glTexParameterfv(unsigned t, unsigned p, const float* v) { if (p == 0x9580) return; RP(glTexParameterfv, T1_pfv)(t1d(t), p, v); }
-GLC void glGetTexParameteriv(unsigned t, unsigned p, int* v)      { if (p == 0x9580) { *v = 0x9584; return; } RP(glGetTexParameteriv, T1_giv)(t1d(t), p, v); }
+GLC void glGetTexParameteriv(unsigned t, unsigned p, int* v)      {
+    ES_FWD_V(glGetTexParameteriv, void (*)(unsigned, unsigned, int*), (t, p, v));
+    if (p == 0x9580) { *v = 0x9584; return; } RP(glGetTexParameteriv, T1_giv)(t1d(t), p, v); }
 GLC void glGetTexParameterfv(unsigned t, unsigned p, float* v)    { if (p == 0x9580) { *v = (float)0x9584; return; } RP(glGetTexParameterfv, T1_gfv)(t1d(t), p, v); }
 GLC void glGenerateMipmap(unsigned t)                             { if (ml_on()) fprintf(stderr, "[mem] mipmap tgt=0x%x rss=%ld\n", t, pf_rss_kb()); RP(glGenerateMipmap, T1_gm)(t1d(t)); }
 

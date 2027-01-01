@@ -1344,7 +1344,9 @@ GLC void glDispatchComputeIndirect(long ind) {
     xs_note_gpu_write();
 }
 
+typedef void (*T_teximg16)(unsigned, int, int, int, int, int, unsigned, unsigned, const void*);
 GLC void glTexImage2D(unsigned t, int l, int i, int w, int h, int b, unsigned f, unsigned ty, const void* p) {
+    ES_FWD_V(glTexImage2D, void (*)(unsigned, int, int, int, int, int, unsigned, unsigned, const void*), (t, l, i, w, h, b, f, ty, p));
     ml_texture("tex2d", t, l, w, h, (unsigned)i);
     /* Re-specifying a texture image releases any TFP color-buffer binding on
      * it (and on all textures sharing that color buffer). */
@@ -1365,6 +1367,16 @@ GLC void glTexImage2D(unsigned t, int l, int i, int w, int h, int b, unsigned f,
     if (i == 0x1903 && ty == 0x1401) i = 0x8229;                 /* GL_RED + UBYTE -> R8 */
     if (i == 0x8229 && f == 0x1908 && !p) f = 0x1903;            /* R8 + RGBA -> RED (masks, gl_new_image) */
     if (i == 0x805B && !p) { i = 0x881A; ty = 0x140B; f = 0x1908; } /* RGBA16 -> RGBA16F (high-bit pixmap) */
+
+    /* norm16: use the emulation (16-bit data or no data; other types keep the old path) */
+    if (dn16_ifmt((unsigned)i) && (!p || ty == 0x1403 || ty == 0x1402)) {
+        T_teximg16 n16 = (T_teximg16)dn16_fn("glTexImage2D", (void*)glTexImage2D);
+        if (n16) {
+            n16(t, l, i, w, h, b, f, ty, p);
+            dx_tex_record_image2d(t, l, i, w, h, p);
+            return;
+        }
+    }
 
     /* Mali ES rejects GL_BGRA/GL_BGR uploads into ordinary fixed-point
      * textures, and GL_BGRA_EXT internal storage is not a drop-in either
@@ -1504,7 +1516,18 @@ static int dx_rgb_subimage(unsigned t, int l, int xo, int yo, int w, int h, cons
     return 1;
 }
 
+typedef void (*T_texsub16)(unsigned, int, int, int, int, int, unsigned, unsigned, const void*);
 GLC void glTexSubImage2D(unsigned t, int l, int xo, int yo, int w, int h, unsigned f, unsigned ty, const void* p) {
+    ES_FWD_V(glTexSubImage2D, void (*)(unsigned, int, int, int, int, int, unsigned, unsigned, const void*), (t, l, xo, yo, w, h, f, ty, p));
+    /* 16-bit data into a float texture (that is how norm16 is stored): let the emulation convert */
+    if ((ty == 0x1403 || ty == 0x1402) && (f == 0x1903 || f == 0x8227 || f == 0x1907 || f == 0x1908)) {
+        int lf = 0;
+        RP(glGetTexLevelParameteriv, void (*)(unsigned, int, unsigned, int*))(t1d(t), l, 0x1003, &lf);
+        if ((lf >= 0x822D && lf <= 0x8230) || lf == 0x881A || lf == 0x881B || lf == 0x8814 || lf == 0x8815) {
+            T_texsub16 n16 = (T_texsub16)dn16_fn("glTexSubImage2D", (void*)glTexSubImage2D);
+            if (n16) { n16(t, l, xo, yo, w, h, f, ty, p); return; }
+        }
+    }
     if (shim_p_on()) { shim_p_texsub++; if (w > 0 && h > 0) shim_p_texsub_bytes += (unsigned long)w * (unsigned long)h * 4ul; }
     ml_texture("tsub2d", t, l, w, h, f);
     if (ml_on()) {
@@ -1649,6 +1672,7 @@ GLC void glTexSubImage2D(unsigned t, int l, int xo, int yo, int w, int h, unsign
 }
 GLC void glTexSubImage3D(unsigned tgt, int lvl, int xo, int yo, int zo,
                          int w, int h, int d, unsigned f, unsigned ty, const void* p) {
+    ES_FWD_V(glTexSubImage3D, void (*)(unsigned, int, int, int, int, int, int, int, unsigned, unsigned, const void*), (tgt, lvl, xo, yo, zo, w, h, d, f, ty, p));
     int ifmt = 0;
     RP(glGetTexLevelParameteriv, void (*)(unsigned, int, unsigned, int*))(
         t1d(tgt), lvl, 0x1003, &ifmt);

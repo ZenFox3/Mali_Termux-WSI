@@ -417,6 +417,7 @@ static void glx_tfp_texture_respecified(unsigned tex);
 static void glx_tfp_texture_deleted(unsigned tex);
 
 #include "../Include/glx_autoes.h"  
+#include "gl_es_fwd.inc"
 #include "gl_compat.c"      
 #define glNamedRenderbufferStorage glx_ovr_glNamedRenderbufferStorage
 #define glNamedRenderbufferStorageMultisample glx_ovr_glNamedRenderbufferStorageMultisample
@@ -3966,6 +3967,15 @@ static void* glx_arb_alias(const char* name) {
     return NULL;
 }
 
+/* desktop glTexStorage2D: only norm16 goes to the emulation, the rest straight to the driver */
+static void glx_n16_storage2d(unsigned t, int lv, unsigned f, int w, int h) {
+    typedef void (*T)(unsigned, int, unsigned, int, int);
+    T p = dn16_ifmt(f) ? (T)dn16_fn("glTexStorage2D", NULL) : NULL;
+    if (!p) p = (T)glx_self_sym("glTexStorage2D");
+    if (!p) p = (T)eglGetProcAddress("glTexStorage2D");
+    if (p) p(t, lv, f, w, h);
+}
+
 static void* glx_gpa(const char* name) {
     static const struct { const char* n; void* f; } tab[] = {
         GPA(glXChooseVisual), GPA(glXCreateContext), GPA(glXCreateNewContext),
@@ -3996,7 +4006,18 @@ static void* glx_gpa(const char* name) {
             fprintf(stderr, "[glx] GetProcAddress('%s') -> NULL\n", name);
         return NULL;
     }
+    if (es_fwd_on()) { void* es = es_hook(name); if (es) return es; }
+    if (!strcmp(name, "glTexStorage2D") && T_glx.ctx && !T_glx.ctx->es_native) return (void*)glx_n16_storage2d;
     { void* me = glx_self_sym(name); if (me) return me; }
+    { void* zf = zfes_proc(name); if (zf) return zf; }
+    if (T_glx.ctx && !T_glx.ctx->es_native && es_lib_ok()) {
+        /* GLES names on a desktop context: prefer our desktop implementation */
+        void* d = NULL;
+        if (!strcmp(name, "glTextureViewEXT") || !strcmp(name, "glTextureViewOES")) d = glx_self_sym("glTextureView");
+        else if (!strcmp(name, "glClipControlEXT")) d = glx_self_sym("glClipControl");
+        if (!d) d = es_hook(name);
+        if (d) return d;
+    }
     void* r = eglGetProcAddress(name);
     if (!r) r = glx_arb_alias(name);
     if (!r && glx_debug_enabled())

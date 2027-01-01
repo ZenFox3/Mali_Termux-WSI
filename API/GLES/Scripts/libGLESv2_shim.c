@@ -2021,7 +2021,7 @@ EXPORT const unsigned char* glGetString(unsigned name) {
             int bcn = bcn_active();
             if (bcn) for (int i = 0; i < bcn_ext_count(); i++) len += 1 + strlen(bcn_ext_name(i));
             const int nzf = zf_count();
-for (int i = 0; i < nzf; i++) len += 1 + strlen(zf_name(i));
+            for (int i = 0; i < nzf; i++) len += 1 + strlen(zf_name(i));
             buf = malloc(len);
             if (!buf) return real_glGetString(name);
             buf[0] = '\0';
@@ -2030,8 +2030,7 @@ for (int i = 0; i < nzf; i++) len += 1 + strlen(zf_name(i));
             if (marker) { strcat(buf, " "); strcat(buf, marker); }
             if (tv) for (int i = 0; i < TV_NEXTS; i++) { strcat(buf, " "); strcat(buf, TV_EXTS[i]); }
             if (bcn) for (int i = 0; i < bcn_ext_count(); i++) { strcat(buf, " "); strcat(buf, bcn_ext_name(i)); }
-            for (int i = 0; i < zf_count(); i++) { strcat(buf, " "); strcat(buf, zf_name(i)); }
-          for (int i = 0; i < nzf; i++) { strcat(buf, " "); strcat(buf, zf_name(i)); }
+            for (int i = 0; i < nzf; i++) { strcat(buf, " "); strcat(buf, zf_name(i)); }
         }
         return (const unsigned char*)buf;
     }
