@@ -35,9 +35,11 @@ VK_BC_HDRS   := $(VK_DIR)/Include/vk_astc_glsl.h $(VK_DIR)/Include/vk_desktop_te
 VK_BC_DIR    ?= $(abspath $(VK_DIR)/bc_shaders)
 VK_CXXFLAGS  := -std=c++17 -fvisibility=hidden -fno-exceptions -fno-rtti -I$(VK_DIR)/Include -Wno-unused-function
 GLSLC        ?= glslc
-VK_BC_NAMES  := bc1 bc2 bc3 bc4 bc5 bc7 bc6h_uf16 bc6h_sf16
+VK_BC_NAMES  := bc1 bc2 bc3 bc4 bc5 bc7 bc6h_uf16 bc6h_sf16 bc4_snorm bc5_snorm
 VK_BC_GLSL   := $(BUILD)/bc_glsl
 VK_BC_SPV    := $(foreach n,$(VK_BC_NAMES),$(VK_BC_DIR)/$(n)_dec.spv $(VK_BC_DIR)/$(n)_enc.spv $(VK_BC_DIR)/$(n)_astc.spv)
+# ASTC LDR has no signed data: no _astc shader for SNORM
+VK_BC_SPV    := $(filter-out %_snorm_astc.spv,$(VK_BC_SPV))
 
 ifeq ($(XLIB),1)
 VK_FLAGS += -DWSI_XLIB

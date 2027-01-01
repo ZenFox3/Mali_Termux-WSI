@@ -5,9 +5,9 @@
 //
 // Formats:
 //   BC1, BC2, BC3, BC4 (UNORM), BC5 (UNORM)  - encoder + decoder
+//   BC4 SNORM, BC5 SNORM  - encoder + decoder (RGBA8_SNORM image, never ASTC)
 //   BC7  - full decoder (8 modes), encoder (mode 6 + mode 1)
 //   BC6H - UF16 and SF16, full decoder (14 modes), encoder for single-region modes
-//   BC4/BC5 SNORM are NOT supported (the shaders only handle the unsigned variants).
 //
 // Design:
 //   * An app image created with a BC format is created internally with a native format:
@@ -70,15 +70,16 @@
 // ----------------------------------------------------------------------------
 // Formats
 // ----------------------------------------------------------------------------
-enum DtFormat { DT_BC1 = 0, DT_BC2, DT_BC3, DT_BC4, DT_BC5, DT_BC7, DT_BC6H_UF16, DT_BC6H_SF16, DT_FORMAT_COUNT };
+enum DtFormat { DT_BC1 = 0, DT_BC2, DT_BC3, DT_BC4, DT_BC5, DT_BC7, DT_BC6H_UF16, DT_BC6H_SF16, DT_BC4_SNORM, DT_BC5_SNORM, DT_FORMAT_COUNT };
 
 inline const char* dtFormatName(DtFormat f) {
-    static const char* n[] = { "bc1", "bc2", "bc3", "bc4", "bc5", "bc7", "bc6h_uf16", "bc6h_sf16" };
+    static const char* n[] = { "bc1", "bc2", "bc3", "bc4", "bc5", "bc7", "bc6h_uf16", "bc6h_sf16", "bc4_snorm", "bc5_snorm" };
     return n[f];
 }
-inline int dtBlockBytes(DtFormat f) { return (f == DT_BC1 || f == DT_BC4) ? 8 : 16; }
+inline int dtBlockBytes(DtFormat f) { return (f == DT_BC1 || f == DT_BC4 || f == DT_BC4_SNORM) ? 8 : 16; }
 // BC6H works with float images (RGBA16F), the other formats use RGBA8
 inline bool dtIsFloatFormat(DtFormat f) { return f == DT_BC6H_UF16 || f == DT_BC6H_SF16; }
+inline bool dtIsSnormFormat(DtFormat f) { return f == DT_BC4_SNORM || f == DT_BC5_SNORM; }
 
 
 #if defined(VKDT_GLSL_ONLY) || defined(VKDT_WITH_GLSL)
@@ -201,7 +202,11 @@ vec3 unpack565(uint c) {
 )GLSL";
 
 static const char* kEncoder = R"GLSL(
+#ifdef BC_SNORM
+layout(rgba8_snorm, set = 0, binding = 1) readonly uniform image2DArray u_inputImage;
+#else
 layout(rgba8, set = 0, binding = 1) readonly uniform image2DArray u_inputImage;
+#endif
 layout(std430, set = 0, binding = 0) writeonly buffer CompressedBuffer { uint blocks[]; };
 
 vec3  g_rgb[16];
@@ -287,6 +292,43 @@ uvec2 encodeColor() {
     return uvec2(c0 | (c1 << 16), bits);
 }
 
+#ifdef BC_SNORM
+// SNORM endpoints are int8 in [-127, 127]; a0 > a1 selects the 8-value palette.
+uvec2 encodeBC4() {
+    float mn = 1.0;
+    float mx = -1.0;
+    for (int i = 0; i < 16; i++) { mn = min(mn, g_ch[i]); mx = max(mx, g_ch[i]); }
+    int a0 = int(round(clamp(mx, -1.0, 1.0) * 127.0));
+    int a1 = int(round(clamp(mn, -1.0, 1.0) * 127.0));
+    float f0 = float(a0);
+    float f1 = float(a1);
+
+    float pal[8];
+    pal[0] = f0;
+    pal[1] = f1;
+    for (int k = 2; k < 8; k++) pal[k] = (float(8 - k) * f0 + float(k - 1) * f1) / 7.0;
+
+    uint lo = 0u;
+    uint hi = 0u;
+    for (int i = 0; i < 16; i++) {
+        float v = g_ch[i] * 127.0;
+        float best = 1e9;
+        uint bi = 0u;
+        for (int k = 0; k < 8; k++) {
+            float d = abs(v - pal[k]);
+            if (d < best) { best = d; bi = uint(k); }
+        }
+        int pos = 3 * i;
+        if (pos < 32) {
+            lo |= bi << uint(pos);
+            if (pos > 29) hi |= bi >> uint(32 - pos);
+        } else {
+            hi |= bi << uint(pos - 32);
+        }
+    }
+    return uvec2((uint(a0) & 255u) | ((uint(a1) & 255u) << 8) | (lo << 16), (lo >> 16) | (hi << 16));
+}
+#else
 uvec2 encodeBC4() {
     float mn = 1.0;
     float mx = 0.0;
@@ -321,6 +363,7 @@ uvec2 encodeBC4() {
     }
     return uvec2(a0 | (a1 << 8) | (lo << 16), (lo >> 16) | (hi << 16));
 }
+#endif
 
 void main() {
     ivec2 bc = ivec2(gl_GlobalInvocationID.xy);
@@ -382,7 +425,11 @@ void main() {
 
 static const char* kDecoder = R"GLSL(
 layout(std430, set = 0, binding = 0) readonly buffer CompressedBuffer { uint blocks[]; };
+#ifdef BC_SNORM
+layout(rgba8_snorm, set = 0, binding = 1) writeonly uniform image2DArray u_outputImage;
+#else
 layout(rgba8, set = 0, binding = 1) writeonly uniform image2DArray u_outputImage;
+#endif
 
 vec3 g_pal[4];
 
@@ -401,8 +448,20 @@ void buildPalette(uint c0, uint c1, bool force4) {
 }
 
 float decodeBC4(uint w0, uint w1, int px) {
+#ifdef BC_SNORM
+    // Endpoints are compared as raw int8; as values, -128 means -1.0 (same as -127).
+    int r0 = bitfieldExtract(int(w0), 0, 8);
+    int r1 = bitfieldExtract(int(w0), 8, 8);
+    float a0 = float(max(r0, -127));
+    float a1 = float(max(r1, -127));
+    bool eightValues = r0 > r1;
+    const float kMin = -127.0, kMax = 127.0;
+#else
     float a0 = float(w0 & 255u);
     float a1 = float((w0 >> 8) & 255u);
+    bool eightValues = a0 > a1;
+    const float kMin = 0.0, kMax = 255.0;
+#endif
     uint lo = (w0 >> 16) | (w1 << 16);
     uint hi = w1 >> 16;
     int pos = 3 * px;
@@ -414,11 +473,11 @@ float decodeBC4(uint w0, uint w1, int px) {
     float v;
     if (idx == 0u)      v = a0;
     else if (idx == 1u) v = a1;
-    else if (a0 > a1)   v = (float(8u - idx) * a0 + float(idx - 1u) * a1) / 7.0;
-    else if (idx == 6u) v = 0.0;
-    else if (idx == 7u) v = 255.0;
+    else if (eightValues) v = (float(8u - idx) * a0 + float(idx - 1u) * a1) / 7.0;
+    else if (idx == 6u) v = kMin;
+    else if (idx == 7u) v = kMax;
     else                v = (float(6u - idx) * a0 + float(idx - 1u) * a1) / 5.0;
-    return v / 255.0;
+    return v / kMax;
 }
 
 void main() {
@@ -1446,9 +1505,10 @@ void main() {
 
 inline std::string vkdt_glsl_source(DtFormat f, bool encoder) {
     static const char* names[] = { "FMT_BC1", "FMT_BC2", "FMT_BC3", "FMT_BC4", "FMT_BC5", "FMT_BC7",
-                                   "FMT_BC6H_UF16", "FMT_BC6H_SF16" };
+                                   "FMT_BC6H_UF16", "FMT_BC6H_SF16", "FMT_BC4", "FMT_BC5" };
     std::string defs = std::string("#define ") + names[f] + " 1\n" +
                        "#define BLOCK_WORDS " + (dtBlockBytes(f) == 8 ? "2" : "4") + "\n";
+    if (dtIsSnormFormat(f)) defs += "#define BC_SNORM 1\n";
     std::string tables;
     const char* body;
     if (f == DT_BC7) {
@@ -1498,6 +1558,7 @@ int main(int argc, char** argv) {
         }
     }
     for (int f = 0; f < DT_FORMAT_COUNT; f++) {
+        if (dtIsSnormFormat((DtFormat)f)) continue;   // ASTC LDR has no signed data
         char path[1024];
         std::snprintf(path, sizeof path, "%s/%s_astc.comp", dir, dtFormatName((DtFormat)f));
         FILE* fp = std::fopen(path, "wb");
@@ -1544,7 +1605,7 @@ inline bool vkdt_is_srgb(VkFormat f) {
            f == VK_FORMAT_BC7_SRGB_BLOCK;
 }
 
-// Returns false for BC formats the shaders cannot handle (BC4/BC5 SNORM).
+// Returns false for formats that are not BC.
 inline bool vkdt_to_dt(VkFormat f, DtFormat* out) {
     switch (f) {
         case VK_FORMAT_BC1_RGB_UNORM_BLOCK: case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
@@ -1553,6 +1614,8 @@ inline bool vkdt_to_dt(VkFormat f, DtFormat* out) {
         case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC3_SRGB_BLOCK: *out = DT_BC3; return true;
         case VK_FORMAT_BC4_UNORM_BLOCK: *out = DT_BC4; return true;
         case VK_FORMAT_BC5_UNORM_BLOCK: *out = DT_BC5; return true;
+        case VK_FORMAT_BC4_SNORM_BLOCK: *out = DT_BC4_SNORM; return true;
+        case VK_FORMAT_BC5_SNORM_BLOCK: *out = DT_BC5_SNORM; return true;
         case VK_FORMAT_BC6H_UFLOAT_BLOCK: *out = DT_BC6H_UF16; return true;
         case VK_FORMAT_BC6H_SFLOAT_BLOCK: *out = DT_BC6H_SF16; return true;
         case VK_FORMAT_BC7_UNORM_BLOCK: case VK_FORMAT_BC7_SRGB_BLOCK: *out = DT_BC7; return true;
@@ -1562,7 +1625,7 @@ inline bool vkdt_to_dt(VkFormat f, DtFormat* out) {
 
 // ASTC transcoding, decided by the layer (vkdtc_set_caps) from the driver features.
 static int vkdt_astc_ldr = 0, vkdt_astc_hdr = 0;
-inline bool vkdt_uses_astc(DtFormat d) { return vkdt_astc_ldr && (!dtIsFloatFormat(d) || vkdt_astc_hdr); }
+inline bool vkdt_uses_astc(DtFormat d) { return vkdt_astc_ldr && !dtIsSnormFormat(d) && (!dtIsFloatFormat(d) || vkdt_astc_hdr); }
 inline bool vkdt_is_astc(VkFormat f) {
     return f == VK_FORMAT_ASTC_4x4_UNORM_BLOCK || f == VK_FORMAT_ASTC_4x4_SRGB_BLOCK ||
            f == VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK_EXT;
@@ -1577,6 +1640,7 @@ inline VkFormat vkdt_native_format(VkFormat f) {
         return vkdt_is_srgb(f) ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
     }
     if (dtIsFloatFormat(d)) return VK_FORMAT_R16G16B16A16_SFLOAT;
+    if (dtIsSnormFormat(d)) return VK_FORMAT_R8G8B8A8_SNORM;
     return vkdt_is_srgb(f) ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
 }
 
@@ -2409,7 +2473,7 @@ void vkdtc_set_caps(int ldr, int hdr) {
     const char* e = std::getenv("VKDT_ASTC");
     if (e && *e == '0') ldr = 0;
     for (int f = 0; ldr && f < DT_FORMAT_COUNT; f++) {
-        if (!vkdt_has_shader((DtFormat)f, "_astc")) ldr = 0;
+        if (!dtIsSnormFormat((DtFormat)f) && !vkdt_has_shader((DtFormat)f, "_astc")) ldr = 0;
     }
     vkdt_astc_ldr = ldr;
     vkdt_astc_hdr = ldr && hdr;
