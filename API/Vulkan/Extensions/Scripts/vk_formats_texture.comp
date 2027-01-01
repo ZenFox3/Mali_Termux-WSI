@@ -1,0 +1,124 @@
+#version 450
+// Buffer -> buffer. Rezultatul se copiaza apoi cu vkCmdCopyBufferToImage.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, set = 0, binding = 0) readonly  buffer Src { uint src[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Dst { uint dst[]; };
+
+layout(push_constant) uniform PC {
+    uint mode, bits, comps, flags;
+    uint width, height;
+    uint srcOff0, srcOff1, srcOff2;     // bytes (planuri)
+    uint srcStride0, srcStride1;        // bytes pe rand (planurile 1 si 2 au acelasi)
+    uint dstOff;                        // bytes, multiplu de 4
+    uint dstRowTexels;                  // = bufferRowLength
+    uint shiftX, shiftY;                // subsampling chroma
+} pc;
+
+const uint M_SCALED8 = 0u, M_R64 = 1u, M_D16 = 2u, M_A1BGR5 = 3u,
+           M_XPACK = 4u, M_422 = 5u, M_PLANAR = 6u;
+const uint F_SIGNED = 1u, F_FLOAT = 2u, F_BGRG = 4u, F_2PLANE = 8u;
+
+uint u8 (uint o) { return bitfieldExtract(src[o >> 2], int((o & 3u) * 8u), 8); }
+uint u16(uint o) { return bitfieldExtract(src[o >> 2], int((o & 2u) * 8u), 16); }
+
+// 10/12 biti aliniati sus -> UNORM16 pe tot intervalul
+uint unorm16(uint o) {
+    uint raw = u16(o);
+    if (pc.bits == 16u) return raw;
+    uint v = raw >> (16u - pc.bits);
+    return (v << (16u - pc.bits)) | (v >> (2u * pc.bits - 16u));
+}
+uint sampleN(uint o) { return pc.bits == 8u ? u8(o) : unorm16(o); }
+
+uint f64to32(uint lo, uint hi) {
+    uint s = hi & 0x80000000u;
+    uint e = (hi >> 20) & 0x7FFu;
+    uint m = ((hi & 0xFFFFFu) << 3) | (lo >> 29);
+    if (e == 0x7FFu) return s | 0x7F800000u | (((hi & 0xFFFFFu) | lo) != 0u ? 0x400000u : 0u);
+    int fe = int(e) - 896;
+    if (fe <= 0)   return s;                  // denormale -> 0
+    if (fe >= 255) return s | 0x7F800000u;    // overflow -> inf
+    return s | (uint(fe) << 23) | m;
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+    if (y >= pc.height) return;
+    uint row = pc.srcOff0 + y * pc.srcStride0;
+    uint out0 = (pc.dstOff >> 2), line = y * pc.dstRowTexels;
+
+    // Iesire pe 16 biti (R16): o invocare scrie 2 texeli, ca sa nu existe race
+    if (pc.mode == M_XPACK && pc.comps == 1u) {
+        if (x * 2u >= pc.width) return;
+        uint a = unorm16(row + x * 4u);
+        uint b = (x * 2u + 1u < pc.width) ? unorm16(row + x * 4u + 2u) : 0u;
+        dst[out0 + (line >> 1) + x] = a | (b << 16);
+        return;
+    }
+    if (x >= pc.width) return;
+    uint i = line + x;
+
+    if (pc.mode == M_SCALED8) {               // BGR(A)8 scaled -> RGBA16F
+        uint p = row + x * pc.comps;
+        vec4 c = vec4(0, 0, 0, 1);
+        for (uint k = 0u; k < pc.comps; k++) {
+            int v = int(u8(p + k));
+            if ((pc.flags & F_SIGNED) != 0u && v > 127) v -= 256;
+            c[k] = float(v);
+        }
+        dst[out0 + i * 2u]      = packHalf2x16(c.bg);
+        dst[out0 + i * 2u + 1u] = packHalf2x16(c.ra);
+    } else if (pc.mode == M_R64) {            // -> RGBA32 (FLOAT/UINT/SINT)
+        uint p = row + x * pc.comps * 8u;
+        bool isF = (pc.flags & F_FLOAT) != 0u, isS = (pc.flags & F_SIGNED) != 0u;
+        for (uint k = 0u; k < 4u; k++) {
+            uint r = (k == 3u) ? (isF ? 0x3F800000u : 1u) : 0u;
+            if (k < pc.comps) {
+                uint lo = src[(p >> 2) + k * 2u], hi = src[(p >> 2) + k * 2u + 1u];
+                if (isF)      r = f64to32(lo, hi);
+                else if (isS) r = (hi == uint(int(lo) >> 31)) ? lo
+                                  : (int(hi) < 0 ? 0x80000000u : 0x7FFFFFFFu);
+                else          r = hi == 0u ? lo : 0xFFFFFFFFu;
+            }
+            dst[out0 + i * 4u + k] = r;
+        }
+    } else if (pc.mode == M_D16) {            // D16 -> D32_SFLOAT
+        dst[out0 + i] = floatBitsToUint(float(u16(row + x * 2u)) / 65535.0);
+    } else if (pc.mode == M_A1BGR5) {         // -> RGBA8
+        uint v = u16(row + x * 2u);
+        vec3 c = vec3(v & 31u, (v >> 5) & 31u, (v >> 10) & 31u) / 31.0;
+        dst[out0 + i] = packUnorm4x8(vec4(c, float(v >> 15)));
+    } else if (pc.mode == M_XPACK) {          // RG16 sau RGBA16
+        uint words = pc.comps / 2u;
+        uint p = row + x * pc.comps * 2u;
+        for (uint k = 0u; k < words; k++)
+            dst[out0 + i * words + k] = unorm16(p + k * 4u) | (unorm16(p + k * 4u + 2u) << 16);
+    } else {                                  // YCbCr: R=Cr, G=Y, B=Cb
+        uint Y, Cb, Cr;
+        if (pc.mode == M_422) {
+            uint p = row + (x >> 1) * 8u;
+            bool bgrg = (pc.flags & F_BGRG) != 0u;
+            Y  = unorm16(p + (x & 1u) * 4u + (bgrg ? 2u : 0u));
+            Cb = unorm16(p + (bgrg ? 0u : 2u));
+            Cr = unorm16(p + (bgrg ? 4u : 6u));
+        } else {
+            uint bpc = pc.bits == 8u ? 1u : 2u;
+            uint cx = x >> pc.shiftX, c = (y >> pc.shiftY) * pc.srcStride1;
+            Y = sampleN(row + x * bpc);
+            if ((pc.flags & F_2PLANE) != 0u) {
+                uint p = pc.srcOff1 + c + cx * 2u * bpc;
+                Cb = sampleN(p);
+                Cr = sampleN(p + bpc);
+            } else {
+                Cb = sampleN(pc.srcOff1 + c + cx * bpc);
+                Cr = sampleN(pc.srcOff2 + c + cx * bpc);
+            }
+        }
+        if (pc.bits == 8u) {
+            dst[out0 + i] = Cr | (Y << 8) | (Cb << 16) | 0xFF000000u;
+        } else {
+            dst[out0 + i * 2u]      = Cr | (Y << 16);
+            dst[out0 + i * 2u + 1u] = Cb | 0xFFFF0000u;
+        }
+    }
+}

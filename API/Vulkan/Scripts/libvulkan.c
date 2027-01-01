@@ -15,6 +15,7 @@ libvulkan.so.1 replacement: applications linking with -lvulkan find all symbols 
 #endif
 #include "../Include/vulkan_wsi_x11.h"
 #include "../Include/vk_shim_check.h"
+#include "../Include/vk_formats_emu.h"
 #include <signal.h>
 #include <ucontext.h>
 
@@ -104,14 +105,14 @@ static PFN_vkVoidFunction q2_wrap(const char* n, PFN_vkVoidFunction f) {
 
 static void fill_gipa(VkInstance inst) {
     for (size_t i = 0; i < NF; i++) {
-        PFN_vkVoidFunction p = chk_wrap(g_names[i], q2_wrap(g_names[i], wsi_gipa(inst, g_names[i])));
+        PFN_vkVoidFunction p = chk_wrap(g_names[i], vfx_wrap(g_names[i], q2_wrap(g_names[i], wsi_gipa(inst, g_names[i]))));
         if (p) __atomic_store_n(&g_tab[i], (void*)p, __ATOMIC_RELEASE);
     }
 }
 
 static void fill_gdpa(VkDevice dev) {
     for (size_t i = 0; i < NF; i++) {
-        PFN_vkVoidFunction p = chk_wrap(g_names[i], q2_wrap(g_names[i], wsi_gdpa(dev, g_names[i])));
+        PFN_vkVoidFunction p = chk_wrap(g_names[i], vfx_wrap(g_names[i], q2_wrap(g_names[i], wsi_gdpa(dev, g_names[i]))));
         if (p) __atomic_store_n(&g_tab[i], (void*)p, __ATOMIC_RELEASE);
     }
 }
@@ -176,7 +177,10 @@ EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInf
     if (!g_ok) return VK_ERROR_INITIALIZATION_FAILED;
     chk_instance(ci);
     VkResult r = wsi_CreateInstance(ci, a, out);
-    if (!r) fill_gipa(*out);
+    if (!r) {
+        vfx_instance(*out, wsi_gipa);
+        fill_gipa(*out);
+    }
     if (g_trace || (chk_mode && r)) fprintf(stderr, "vulkan-shim: vkCreateInstance = %d\n", r);
     return r;
 }
@@ -189,7 +193,10 @@ EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice pd,
     VkResult r = wsi_CreateDevice(pd, ci, a, out);
     if (r == VK_SUCCESS)
         g_gdq = (PFN_vkGetDeviceQueue)wsi_gdpa(*out, "vkGetDeviceQueue");
-    if (!r) fill_gdpa(*out);
+    if (!r) {
+        vfx_device(pd, *out, wsi_gdpa);
+        fill_gdpa(*out);
+    }
     if (g_trace || (chk_mode && r)) fprintf(stderr, "vulkan-shim: vkCreateDevice = %d\n", r);
     return r;
 }
@@ -210,12 +217,12 @@ EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance
     if (!strcmp(n, "vkCreateDevice"))   return trace_pa("GIPA", n, (PFN_vkVoidFunction)vkCreateDevice);
     if (!strcmp(n, "vkGetDeviceProcAddr"))   return trace_pa("GIPA", n, (PFN_vkVoidFunction)vkGetDeviceProcAddr);
     if (!strcmp(n, "vkGetInstanceProcAddr")) return trace_pa("GIPA", n, (PFN_vkVoidFunction)vkGetInstanceProcAddr);
-    return trace_pa("GIPA", n, chk_wrap(n, q2_wrap(n, wsi_gipa(i, n))));
+    return trace_pa("GIPA", n, chk_wrap(n, vfx_wrap(n, q2_wrap(n, wsi_gipa(i, n)))));
 }
 
 EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice d, const char* n) {
     shim_init();
     if (!g_ok || !n) return NULL;
     if (!strcmp(n, "vkGetDeviceProcAddr")) return trace_pa("GDPA", n, (PFN_vkVoidFunction)vkGetDeviceProcAddr);
-    return trace_pa("GDPA", n, chk_wrap(n, q2_wrap(n, wsi_gdpa(d, n))));
+    return trace_pa("GDPA", n, chk_wrap(n, vfx_wrap(n, q2_wrap(n, wsi_gdpa(d, n)))));
 }

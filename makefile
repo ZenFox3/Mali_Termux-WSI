@@ -295,7 +295,12 @@ $(BUILD)/vk/cr_%.inc: API/Vulkan/Extensions/Scripts/cr_%.frag
 	@mkdir -p $(BUILD)/vk
 	$(or $(GLSLC),glslc) -mfmt=c $< -o $@
 
-$(VK_OUT): $(BUILD)/vk/cr_select.inc $(BUILD)/vk/cr_draw.inc $(BUILD)/vk/cr_vs.inc $(BUILD)/vk/cr_fs.inc $(VK_SRC) $(VK_DEPS) $(VK_WL_SRC) $(VK_WL_HDR) $(VK_BC_OBJ)
+# Format emulation shader (vk_formats_emu.h)
+$(BUILD)/vk/vkt.inc: API/Vulkan/Extensions/Scripts/vk_formats_texture.comp
+	@mkdir -p $(BUILD)/vk
+	$(or $(GLSLC),glslc) -O --target-env=vulkan1.1 -mfmt=c $< -o $@
+
+$(VK_OUT): $(BUILD)/vk/vkt.inc $(BUILD)/vk/cr_select.inc $(BUILD)/vk/cr_draw.inc $(BUILD)/vk/cr_vs.inc $(BUILD)/vk/cr_fs.inc $(VK_SRC) $(VK_DEPS) $(VK_WL_SRC) $(VK_WL_HDR) $(VK_BC_OBJ)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(VK_CFLAGS) $(VK_FLAGS) -shared -Wl,-soname,libvulkan.so.1 \
 		$(VK_SRC) $(VK_WL_SRC) $(VK_BC_OBJ) -o $@ $(LDFLAGS) $(VK_LIBS)
