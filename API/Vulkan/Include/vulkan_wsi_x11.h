@@ -2803,6 +2803,10 @@ static VkResult VKAPI_CALL wsi_EnumerateDeviceExtensionProperties(VkPhysicalDevi
             VkExtensionProperties bs = { "VK_EXT_border_color_swizzle", 1 };
             adv[na++] = bs;
         }
+        if (wsi_dic_can(pd)) {
+            VkExtensionProperties dic = { "VK_KHR_draw_indirect_count", 1 };
+            adv[na++] = dic;
+        }
         if (wsi_cr_can(pd)) {
             VkExtensionProperties cr = { "VK_EXT_conditional_rendering", 2 };
             adv[na++] = cr;
@@ -4862,7 +4866,7 @@ static VkResult wsi_device_created(VkPhysicalDevice pd, const VkDeviceCreateInfo
     if (wsi_dbg_enabled() && (wsi_dc_on || wsi_vd_on || wsi_af_emu || wsi_cs_emu))
         fprintf(stderr, "vulkan_info:: emulation on:%s%s%s%s\n",
                 wsi_dc_on ? " depthClamp" : "", wsi_vd_on ? " vertex_attribute_divisor" : "",
-                wsi_af_emu ? " A2R10G10B10" : "", wsi_cs_emu ? " workgroup" : "");
+                wsi_af_emu ? " vertex_formats" : "", wsi_cs_emu ? " workgroup" : "");
     return VK_SUCCESS;
 }
 
@@ -4893,6 +4897,11 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
             continue;
         }
         if (!strcmp(name, "VK_EXT_border_color_swizzle") && wsi_bs_can(pd)) continue;
+        if (!strcmp(name, "VK_KHR_draw_indirect_count") && wsi_dic_can(pd)) {
+            wsi_dic_on = 1;
+            wsi_cr_on = 1;   /* same hooks, draw list and buffer device address */
+            continue;
+        }
         if (!strcmp(name, "VK_EXT_conditional_rendering") && wsi_cr_can(pd)) {
             wsi_cr_on = 1;
             continue;

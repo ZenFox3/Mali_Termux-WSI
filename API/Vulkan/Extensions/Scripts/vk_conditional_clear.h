@@ -320,7 +320,7 @@ static int cr_clear(cr_cb* s, uint32_t na, const VkClearAttachment* at, uint32_t
             vkCmdSetViewport_(cb, 0, 1, &v);
             vkCmdSetScissor_(cb, 0, 1, q);
             uint32_t cmd[4] = { 3, 1, 0, 0 };
-            VkDeviceSize off = cr_draw_add(s, 1, 4, cmd, 0, 0);
+            VkDeviceSize off = cr_draw_add(s, 1, 4, cmd, 0, 0, 0);
             if (off) vkCmdDrawIndirect_(cb, s->arena->buf, off, 1, CR_ENTRY);
         }
     }

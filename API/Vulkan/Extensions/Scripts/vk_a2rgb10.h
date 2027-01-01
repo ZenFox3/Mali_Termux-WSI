@@ -1,6 +1,8 @@
 /* A2R10G10B10 SNORM / USCALED / SSCALED vertex formats, for drivers that only have
  * the A2B10G10R10 versions. The pipeline uses the ABGR format and the vertex shader
  * swaps R and B (Vulkan has no component swizzle for vertex attributes).
+ * B10G11R11_UFLOAT vertex buffers, if missing, are read as R32_UINT and decoded in the
+ * shader (VK_EMU_B10G11R11=0 off).
  * Vertex buffers only: no images, no texel buffers.
  * VK_EMU_A2RGB10=0 off, VK_EMU_A2RGB10_DUMP=prefix writes prefix.spv.
  * Uses the shader module copies kept by vk_depth_clamp.h. */
@@ -8,30 +10,34 @@
 #define WSI_VK_A2RGB10_H
 #include "vk_a2rgb10_spirv.h"
 
-static const VkFormat af_from[3] = { VK_FORMAT_A2R10G10B10_SNORM_PACK32,
-    VK_FORMAT_A2R10G10B10_USCALED_PACK32, VK_FORMAT_A2R10G10B10_SSCALED_PACK32 };
-static const VkFormat af_to[3] = { VK_FORMAT_A2B10G10R10_SNORM_PACK32,
-    VK_FORMAT_A2B10G10R10_USCALED_PACK32, VK_FORMAT_A2B10G10R10_SSCALED_PACK32 };
+#define AF_N 4
+static const VkFormat af_from[AF_N] = { VK_FORMAT_A2R10G10B10_SNORM_PACK32,
+    VK_FORMAT_A2R10G10B10_USCALED_PACK32, VK_FORMAT_A2R10G10B10_SSCALED_PACK32,
+    VK_FORMAT_B10G11R11_UFLOAT_PACK32 };
+static const VkFormat af_to[AF_N] = { VK_FORMAT_A2B10G10R10_SNORM_PACK32,
+    VK_FORMAT_A2B10G10R10_USCALED_PACK32, VK_FORMAT_A2B10G10R10_SSCALED_PACK32,
+    VK_FORMAT_R32_UINT };
 
 /* bit k set: af_from[k] is missing and af_to[k] can stand in for it */
 static int wsi_af_mask(VkPhysicalDevice pd) {
     const char* off = getenv("VK_EMU_A2RGB10");
-    if (off && off[0] == '0') return 0;
+    const char* off_rg11 = getenv("VK_EMU_B10G11R11");
+    int allow = (off && off[0] == '0' ? 0 : 7) | (off_rg11 && off_rg11[0] == '0' ? 0 : 8);
     PFN_vkGetPhysicalDeviceFormatProperties get = (PFN_vkGetPhysicalDeviceFormatProperties)
         g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFormatProperties");
     int mask = 0;
-    for (int k = 0; get && k < 3; k++) {
+    for (int k = 0; get && k < AF_N; k++) {
         VkFormatProperties a = {0}, b = {0};
         get(pd, af_from[k], &a);
         get(pd, af_to[k], &b);
         if (!(a.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) &&
             (b.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) mask |= 1 << k;
     }
-    return mask;
+    return mask & allow;
 }
 
 static void wsi_af_format_props(VkPhysicalDevice pd, VkFormat fmt, VkFormatProperties* p) {
-    for (int k = 0; k < 3; k++)
+    for (int k = 0; k < AF_N; k++)
         if (fmt == af_from[k] && (wsi_af_mask(pd) & (1 << k)))
             p->bufferFeatures |= VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
 }
@@ -51,12 +57,14 @@ static void af_patch(VkDevice d, VkGraphicsPipelineCreateInfo* ci, af_tmp* t) {
     for (uint32_t k = 0; k < ci->stageCount; k++)
         if (ci->pStages[k].stage == VK_SHADER_STAGE_VERTEX_BIT) pick = (int)k;
     if (pick < 0 || !vi) return;
-    uint32_t n = vi->vertexAttributeDescriptionCount, locs = 0;
+    uint32_t n = vi->vertexAttributeDescriptionCount, locs = 0, ulocs = 0;
     for (uint32_t i = 0; i < n; i++)
-        for (int k = 0; k < 3; k++)
+        for (int k = 0; k < AF_N; k++)
             if (vi->pVertexAttributeDescriptions[i].format == af_from[k] &&
-                (wsi_af_emu & (1 << k)) && vi->pVertexAttributeDescriptions[i].location < 32)
+                (wsi_af_emu & (1 << k)) && vi->pVertexAttributeDescriptions[i].location < 32) {
                 locs |= 1u << vi->pVertexAttributeDescriptions[i].location;
+                if (k == 3) ulocs |= 1u << vi->pVertexAttributeDescriptions[i].location;
+            }
     if (!locs) return;
     t->attr = malloc(n * sizeof *t->attr);
     t->st = malloc(ci->stageCount * sizeof *t->st);
@@ -72,14 +80,14 @@ static void af_patch(VkDevice d, VkGraphicsPipelineCreateInfo* ci, af_tmp* t) {
         pthread_mutex_lock(&dc_mu);
         for (dc_mod* m = dc_mods; m; m = m->next)
             if (m->h == s->module) {
-                t->code = wsi_af_rewrite(m->code, m->len, s->pName, locs, &len, &err);
+                t->code = wsi_af_rewrite(m->code, m->len, s->pName, locs, ulocs, &len, &err);
                 break;
             }
         pthread_mutex_unlock(&dc_mu);
     } else {
         inl = (const VkShaderModuleCreateInfo*)s->pNext;
         if (inl && inl->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO)
-            t->code = wsi_af_rewrite(inl->pCode, inl->codeSize / 4, s->pName, locs, &len, &err);
+            t->code = wsi_af_rewrite(inl->pCode, inl->codeSize / 4, s->pName, locs, ulocs, &len, &err);
     }
     if (t->code) {
         const char* dump = getenv("VK_EMU_A2RGB10_DUMP");
@@ -105,11 +113,11 @@ static void af_patch(VkDevice d, VkGraphicsPipelineCreateInfo* ci, af_tmp* t) {
         }
         ci->pStages = t->st;
     } else if (err) {
-        fprintf(stderr, "vulkan_error:: A2R10G10B10: vertex shader not rewritten\n");
+        fprintf(stderr, "vulkan_error:: vertex format emulation: vertex shader not rewritten\n");
         return;                              /* leave the pipeline as the app made it */
     }
     for (uint32_t i = 0; i < n; i++)
-        for (int k = 0; k < 3; k++)
+        for (int k = 0; k < AF_N; k++)
             if (t->attr[i].format == af_from[k] && (wsi_af_emu & (1 << k))) t->attr[i].format = af_to[k];
     t->vi = *vi;
     t->vi.pVertexAttributeDescriptions = t->attr;

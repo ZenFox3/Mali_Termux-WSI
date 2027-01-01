@@ -50,6 +50,7 @@ typedef struct cr_cb {
 } cr_cb;
 
 static int wsi_cr_on;
+static int wsi_dic_on;   /* emulated VK_KHR_draw_indirect_count */
 static cr_cb* cr_list;
 static pthread_mutex_t cr_mu = PTHREAD_MUTEX_INITIALIZER;
 static VkDevice cr_dev;
@@ -86,6 +87,24 @@ static int wsi_cr_can(VkPhysicalDevice pd) {
     VkPhysicalDeviceFeatures2 f = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &b };
     feat(pd, &f);
     return b.bufferDeviceAddress == VK_TRUE;
+}
+
+/* VK_KHR_draw_indirect_count uses the same draw list; VK_EMU_DRAW_COUNT=0 turns it off */
+static int wsi_dic_can(VkPhysicalDevice pd) {
+    const char* on = getenv("VK_EMU_DRAW_COUNT");
+    if ((on && on[0] == '0') || !wsi_cr_can(pd)) return 0;
+    PFN_vkEnumerateDeviceExtensionProperties real = (PFN_vkEnumerateDeviceExtensionProperties)
+        g_real_gipa(g_c->inst, "vkEnumerateDeviceExtensionProperties");
+    uint32_t n = 0;
+    if (!real || real(pd, NULL, &n, NULL)) return 0;
+    VkExtensionProperties* x = malloc((n + 1) * sizeof *x);
+    if (!x) return 0;
+    int native = 0;
+    real(pd, NULL, &n, x);
+    for (uint32_t i = 0; i < n; i++)
+        if (!strcmp(x[i].extensionName, "VK_KHR_draw_indirect_count")) native = 1;
+    free(x);
+    return !native;
 }
 
 static cr_cb* cr_find(VkCommandBuffer cb) {
@@ -499,7 +518,7 @@ fail:
 /* add n draws to the list; args for a direct draw, else they are read from src. Returns the
  * arena offset of the first command, or 0 if they have to stay unconditional */
 static VkDeviceSize cr_draw_add(cr_cb* s, uint32_t n, uint32_t words, const uint32_t* args,
-        uint64_t src, uint32_t stride) {
+        uint64_t src, uint32_t stride, uint64_t cnt) {
     if (!s->count || n > s->cap - s->count[0]) {
         static int warned;
         if (!warned++) fprintf(stderr, "vulkan_warning:: draw not conditional (no list for this pass, or full)\n");
@@ -510,9 +529,10 @@ static VkDeviceSize cr_draw_add(cr_cb* s, uint32_t n, uint32_t words, const uint
         uint32_t* e = (uint32_t*)(s->arena->map + off + i * CR_ENTRY);
         uint64_t from = src ? src + (uint64_t)i * stride : 0;
         memset(e, 0, CR_ENTRY);
-        e[0] = (uint32_t)s->cond_addr; e[1] = (uint32_t)(s->cond_addr >> 32);
+        if (s->active) { e[0] = (uint32_t)s->cond_addr; e[1] = (uint32_t)(s->cond_addr >> 32); }
         e[2] = (uint32_t)from; e[3] = (uint32_t)(from >> 32);
         e[4] = s->inverted; e[5] = words;
+        e[6] = (uint32_t)cnt; e[7] = (uint32_t)(cnt >> 32); e[18] = i;
         if (args) memcpy(e + 8, args, words * 4);
     }
     s->count[0] += n;
@@ -598,7 +618,7 @@ static void VKAPI_CALL wsi_cr_CmdDraw(VkCommandBuffer cb, uint32_t nv, uint32_t 
         uint32_t fv, uint32_t fi) {
     cr_cb* s = cr_find(cb);
     uint32_t cmd[4] = { nv, ni, fv, fi };
-    VkDeviceSize off = s && s->active ? cr_draw_add(s, 1, 4, cmd, 0, 0) : 0;
+    VkDeviceSize off = s && s->active ? cr_draw_add(s, 1, 4, cmd, 0, 0, 0) : 0;
     if (off) { CR_FN(vkCmdDrawIndirect); vkCmdDrawIndirect_(cb, s->arena->buf, off, 1, CR_ENTRY); }
     else { CR_FN(vkCmdDraw); vkCmdDraw_(cb, nv, ni, fv, fi); }
 }
@@ -606,7 +626,7 @@ static void VKAPI_CALL wsi_cr_CmdDrawIndexed(VkCommandBuffer cb, uint32_t nx, ui
         uint32_t fx, int32_t vo, uint32_t fi) {
     cr_cb* s = cr_find(cb);
     uint32_t cmd[5] = { nx, ni, fx, (uint32_t)vo, fi };
-    VkDeviceSize off = s && s->active ? cr_draw_add(s, 1, 5, cmd, 0, 0) : 0;
+    VkDeviceSize off = s && s->active ? cr_draw_add(s, 1, 5, cmd, 0, 0, 0) : 0;
     if (off) { CR_FN(vkCmdDrawIndexedIndirect); vkCmdDrawIndexedIndirect_(cb, s->arena->buf, off, 1, CR_ENTRY); }
     else { CR_FN(vkCmdDrawIndexed); vkCmdDrawIndexed_(cb, nx, ni, fx, vo, fi); }
 }
@@ -616,12 +636,41 @@ static void VKAPI_CALL wsi_cr_##f(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize
     CR_FN(vk##f);                                                                          \
     cr_cb* s = cr_find(cb);                                                                \
     VkDeviceSize off = s && s->active && n                                                 \
-        ? cr_draw_add(s, n, words, NULL, cr_address(buf) + at, stride) : 0;                \
+        ? cr_draw_add(s, n, words, NULL, cr_address(buf) + at, stride, 0) : 0;             \
     if (off) vk##f##_(cb, s->arena->buf, off, n, CR_ENTRY);                                \
     else vk##f##_(cb, buf, at, n, stride);                                                 \
 }
 CR_INDIRECT(CmdDrawIndirect, 4)
 CR_INDIRECT(CmdDrawIndexedIndirect, 5)
+
+/* The count is only known on the GPU: record maxn single draws (no multiDrawIndirect on
+ * Mali) and let the helper give the ones past the count zero instances. */
+static void cr_count_draw(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize at, VkBuffer cnt,
+        VkDeviceSize cnt_at, uint32_t maxn, uint32_t stride, int indexed) {
+    CR_FN(vkCmdDrawIndirect); CR_FN(vkCmdDrawIndexedIndirect);
+    cr_cb* s = cr_find(cb);
+    if (!maxn) return;
+    VkDeviceSize off = s ? cr_draw_add(s, maxn, indexed ? 5 : 4, NULL, cr_address(buf) + at,
+                                       stride, cr_address(cnt) + cnt_at) : 0;
+    if (!off) {   /* drawing all maxn would be wrong */
+        static int warned;
+        if (!warned++) fprintf(stderr, "vulkan_error:: draw indirect count dropped (no list, or %u draws do not fit)\n", maxn);
+        return;
+    }
+    for (uint32_t i = 0; i < maxn; i++) {
+        VkDeviceSize o = off + (VkDeviceSize)i * CR_ENTRY;
+        if (indexed) vkCmdDrawIndexedIndirect_(cb, s->arena->buf, o, 1, CR_ENTRY);
+        else vkCmdDrawIndirect_(cb, s->arena->buf, o, 1, CR_ENTRY);
+    }
+}
+static void VKAPI_CALL wsi_cr_CmdDrawIndirectCount(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off,
+        VkBuffer cnt, VkDeviceSize cnt_off, uint32_t maxn, uint32_t stride) {
+    cr_count_draw(cb, buf, off, cnt, cnt_off, maxn, stride, 0);
+}
+static void VKAPI_CALL wsi_cr_CmdDrawIndexedIndirectCount(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off,
+        VkBuffer cnt, VkDeviceSize cnt_off, uint32_t maxn, uint32_t stride) {
+    cr_count_draw(cb, buf, off, cnt, cnt_off, maxn, stride, 1);
+}
 
 static void cr_pass_begin(VkCommandBuffer cb, VkRenderPass rp) {
     cr_cb* s = cr_find(cb);
@@ -683,6 +732,12 @@ CR_BASE(CmdDispatchBaseKHR)
 static PFN_vkVoidFunction wsi_cr_lookup(VkDevice d, const char* n) {
     if (!wsi_cr_on) return NULL;
     if (d) cr_dev = d;
+    if (wsi_dic_on) {
+        if (!strcmp(n, "vkCmdDrawIndirectCount") || !strcmp(n, "vkCmdDrawIndirectCountKHR"))
+            return (PFN_vkVoidFunction)wsi_cr_CmdDrawIndirectCount;
+        if (!strcmp(n, "vkCmdDrawIndexedIndirectCount") || !strcmp(n, "vkCmdDrawIndexedIndirectCountKHR"))
+            return (PFN_vkVoidFunction)wsi_cr_CmdDrawIndexedIndirectCount;
+    }
     if (!strcmp(n, "vkCmdBeginConditionalRenderingEXT"))
         return (PFN_vkVoidFunction)wsi_cr_CmdBeginConditionalRendering;
     if (!strcmp(n, "vkCmdEndConditionalRenderingEXT"))

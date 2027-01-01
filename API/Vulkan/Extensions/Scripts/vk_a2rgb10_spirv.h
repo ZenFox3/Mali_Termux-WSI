@@ -1,5 +1,6 @@
-/* Vertex shader rewrite: inputs at the given locations are read as vec4, R and B
- * swapped, then stored into the original variable (now Private). Pure C. */
+/* Vertex shader rewrite: inputs at the given locations are read as vec4 with R and B
+ * swapped (locs), or as a uint decoded from B10G11R11 (the subset in ulocs), then stored
+ * into the original variable (now Private). Pure C. */
 #ifndef WSI_VK_A2RGB10_SPIRV_H
 #define WSI_VK_A2RGB10_SPIRV_H
 #include "vk_fill_spirv.h"
@@ -8,7 +9,7 @@
 /* Returns the new module (caller frees). NULL with *err = 0: the shader reads none of
  * the locations; *err = 1: it uses a construct that is not handled. */
 static uint32_t* wsi_af_rewrite(const uint32_t* code, size_t len, const char* entry,
-                                uint32_t locs, size_t* out_len, int* err) {
+                                uint32_t locs, uint32_t ulocs, size_t* out_len, int* err) {
     *err = 1;
     if (len < 5 || code[0] != 0x07230203) return NULL;
     uint32_t bound = code[3], next = bound;
@@ -16,7 +17,7 @@ static uint32_t* wsi_af_rewrite(const uint32_t* code, size_t len, const char* en
     const uint32_t** def = calloc(bound, sizeof *def);
     if (!def) return NULL;
 
-    struct { uint32_t id, type, comps, neu, ptr_in, ptr_priv; } v[AF_MAX];
+    struct { uint32_t id, type, comps, neu, ptr_in, ptr_priv, packed; } v[AF_MAX];
     uint32_t nv = 0, tfloat = 0, tvec4 = 0;
     const uint32_t* ep = NULL;
     int aggregate = 0, fail = 0;
@@ -51,7 +52,7 @@ static uint32_t* wsi_af_rewrite(const uint32_t* code, size_t len, const char* en
             if (!comps) { aggregate = 1; continue; }
             if (!(locs & (1u << loc))) continue;
             if (component || nv == AF_MAX) { fail = 1; break; }
-            v[nv].id = id; v[nv].type = t; v[nv].comps = comps; nv++;
+            v[nv].id = id; v[nv].type = t; v[nv].comps = comps; v[nv].packed = (ulocs >> loc) & 1; nv++;
         }
     }
     if (!ep || fail || !nv) {
@@ -68,8 +69,31 @@ static uint32_t* wsi_af_rewrite(const uint32_t* code, size_t len, const char* en
     if (!tvec4) { tvec4 = next++; FS(&types, 23, tvec4, tfloat, 4); }
     uint32_t ptr_vec4 = next++;
     FS(&types, 32, ptr_vec4, 1, tvec4);
+    /* B10G11R11 decode: the types and constants it needs */
+    uint32_t tuint = 0, tvec2 = 0, glsl = 0, ptr_uint = 0, one = 0;
+    uint32_t cst[7] = {0};
+    static const uint32_t cval[7] = { 0x7ff, 4, 11, 20, 22, 0x3ff, 5 };
+    int packed = 0, new_import = 0;
+    for (uint32_t k = 0; k < nv; k++) packed |= (int)v[k].packed;
+    if (packed) {
+        FS_EACH(i) {
+            const uint32_t* in = code + i;
+            uint32_t op = in[0] & 0xffff, wc = in[0] >> 16;
+            if (op == 21 && wc == 4 && in[2] == 32 && in[3] == 0) tuint = in[1];
+            if (op == 23 && wc == 4 && in[2] == tfloat && in[3] == 2) tvec2 = in[1];
+            if (op == 11 && wc == 6 && !strncmp((const char*)(in + 2), "GLSL.std.450", 16))
+                glsl = in[1];
+        }
+        if (!tuint) { tuint = next++; FS(&types, 21, tuint, 32, 0); }
+        if (!tvec2) { tvec2 = next++; FS(&types, 23, tvec2, tfloat, 2); }
+        for (int c = 0; c < 7; c++) { cst[c] = next++; FS(&types, 43, tuint, cst[c], cval[c]); }
+        one = next++; FS(&types, 43, tfloat, one, 0x3f800000u);
+        ptr_uint = next++; FS(&types, 32, ptr_uint, 1, tuint);
+        if (!glsl) { glsl = next++; new_import = 1; }
+    }
     for (uint32_t k = 0; k < nv; k++) {
-        v[k].neu = next++; v[k].ptr_priv = next++; v[k].ptr_in = ptr_vec4;
+        v[k].neu = next++; v[k].ptr_priv = next++;
+        v[k].ptr_in = v[k].packed ? ptr_uint : ptr_vec4;
         FS(&types, 32, v[k].ptr_priv, 6, v[k].type);
     }
 #define AF_VAR(x) ({ int r_ = -1; for (uint32_t k_ = 0; k_ < nv; k_++) if (v[k_].id == (x)) r_ = (int)k_; r_; })
@@ -81,9 +105,33 @@ static uint32_t* wsi_af_rewrite(const uint32_t* code, size_t len, const char* en
         uint32_t op = in[0] & 0xffff, wc = in[0] >> 16;
         if (pending && op != 59 && op != 8 && op != 317) {   /* after the OpVariables */
             for (uint32_t k = 0; k < nv; k++) {
-                uint32_t val = next++, sw = next++;
-                FS(&b, 61, tvec4, val, v[k].neu);
-                FS(&b, 79, tvec4, sw, val, val, 2, 1, 0, 3);
+                uint32_t sw = next++;
+                if (!v[k].packed) {
+                    uint32_t val = next++;
+                    FS(&b, 61, tvec4, val, v[k].neu);
+                    FS(&b, 79, tvec4, sw, val, val, 2, 1, 0, 3);
+                } else {
+                    /* 11/10-bit floats share the half-float exponent: shift into place */
+                    uint32_t raw = next++, r = next++, rs = next++, g0 = next++, g = next++,
+                             gs = next++, rg = next++, b0 = next++, bb = next++, bs = next++,
+                             f01 = next++, f2 = next++, x = next++, y = next++, z = next++;
+                    FS(&b, 61, tuint, raw, v[k].neu);
+                    FS(&b, 199, tuint, r, raw, cst[0]);
+                    FS(&b, 196, tuint, rs, r, cst[1]);
+                    FS(&b, 194, tuint, g0, raw, cst[2]);
+                    FS(&b, 199, tuint, g, g0, cst[0]);
+                    FS(&b, 196, tuint, gs, g, cst[3]);
+                    FS(&b, 197, tuint, rg, rs, gs);
+                    FS(&b, 194, tuint, b0, raw, cst[4]);
+                    FS(&b, 199, tuint, bb, b0, cst[5]);
+                    FS(&b, 196, tuint, bs, bb, cst[6]);
+                    FS(&b, 12, tvec2, f01, glsl, 62 /* UnpackHalf2x16 */, rg);
+                    FS(&b, 12, tvec2, f2, glsl, 62, bs);
+                    FS(&b, 81, tfloat, x, f01, 0);
+                    FS(&b, 81, tfloat, y, f01, 1);
+                    FS(&b, 81, tfloat, z, f2, 0);
+                    FS(&b, 80, tvec4, sw, x, y, z, one);
+                }
                 uint32_t res = sw;
                 if (v[k].comps == 1) { res = next++; FS(&b, 81, v[k].type, res, sw, 0); }
                 else if (v[k].comps == 2) { res = next++; FS(&b, 79, v[k].type, res, sw, sw, 0, 1); }
@@ -91,6 +139,11 @@ static uint32_t* wsi_af_rewrite(const uint32_t* code, size_t len, const char* en
                 FS(&b, 62, v[k].id, res);
             }
             pending = 0; done = 1;
+        }
+        if (op == 14 && new_import) {                       /* before OpMemoryModel */
+            uint32_t s[4] = {0};
+            memcpy(s, "GLSL.std.450", 12);
+            FS(&b, 11, glsl, s[0], s[1], s[2], s[3]);
         }
         if (op == 15) {                                     /* entry points */
             size_t first = b.n;

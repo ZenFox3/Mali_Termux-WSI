@@ -3,12 +3,15 @@
 #extension GL_EXT_buffer_reference_uvec2 : require
 layout(local_size_x = 1) in;
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint v[]; };
-/* one indirect draw; src = 0 means the command is in args[] */
-struct Draw { uvec2 cond; uvec2 src; uint inverted, words, pad0, pad1; uint args[5]; uint cmd[5]; uint pad2, pad3; };
+/* one indirect draw; src = 0 means the command is in args[], cond = 0 unconditional,
+ * cnt != 0 runs it only if index < the value at cnt (draw indirect count) */
+struct Draw { uvec2 cond; uvec2 src; uint inverted, words; uvec2 cnt; uint args[5]; uint cmd[5]; uint index, pad; };
 layout(set = 0, binding = 0, std430) buffer List { uint count, p0, p1, p2; Draw d[]; };
 void main() {
     for (uint i = 0u; i < count; i++) {
-        bool run = (Words(d[i].cond).v[0] != 0u) != (d[i].inverted != 0u);
+        bool run = true;
+        if (d[i].cond != uvec2(0u)) run = (Words(d[i].cond).v[0] != 0u) != (d[i].inverted != 0u);
+        if (d[i].cnt != uvec2(0u) && d[i].index >= Words(d[i].cnt).v[0]) run = false;
         bool indirect = d[i].src != uvec2(0u);
         for (uint w = 0u; w < 5u; w++) {
             uint v = 0u;
