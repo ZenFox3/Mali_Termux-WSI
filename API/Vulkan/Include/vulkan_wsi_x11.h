@@ -71,6 +71,9 @@
 #include <stddef.h>
 #ifndef WSI_NO_BC
 #include "vk_desktop_texture_c.h"
+#ifndef _WIN32
+#include "../../../Include/native_display.h"
+#endif
 #else
 #define vkdtc_available() 0
 #define vkdtc_patch_features(f) ((void)(f))
@@ -2395,11 +2398,47 @@ static VkResult VKAPI_CALL wsi_AcquireNextImage2KHR(VkDevice d,
 #define WSI_DISPLAY_HANDLE ((VkDisplayKHR)(uintptr_t)0x41)
 #define WSI_DISPLAY_MODE   ((VkDisplayModeKHR)(uintptr_t)0x42)
 
-static void wsi_disp_mode(uint32_t* w, uint32_t* h, uint32_t* r) {
-    uint32_t W = 1280, H = 720, R = 60;
+/* Real panel size + refresh from libnativedisplay.so; defaults if it can't be used.
+ * VK_DISPLAY_MODE=WxH@R overrides the result. */
+static uint32_t wsi_disp_w = 1280, wsi_disp_h = 720, wsi_disp_hz = 60;
+static pthread_once_t wsi_disp_once = PTHREAD_ONCE_INIT;
+
+static void wsi_disp_probe(void) {
+    const char* src = "default";
+#ifndef _WIN32
+    nd_Display** d = NULL;
+    if (nd_ADisplay_acquirePhysicalDisplays(&d) > 0 && d) {
+        nd_DisplayConfig* cfg = NULL;
+        if (nd_ADisplay_getCurrentConfig(d[0], &cfg) == 0 && cfg) {
+            int32_t w = nd_ADisplayConfig_getWidth(cfg);
+            int32_t h = nd_ADisplayConfig_getHeight(cfg);
+            float fps = nd_ADisplayConfig_getFps(cfg);
+            if (w > 0 && h > 0) {
+                wsi_disp_w = (uint32_t)w;
+                wsi_disp_h = (uint32_t)h;
+                if (fps >= 1.0f) wsi_disp_hz = (uint32_t)(fps + 0.5f);
+                src = "libnativedisplay.so";
+            }
+        }
+        nd_ADisplay_release(d);
+    }
+#endif
     const char* e = getenv("VK_DISPLAY_MODE");
-    if (e && *e) sscanf(e, "%ux%u@%u", &W, &H, &R);
-    if (w) *w = W; if (h) *h = H; if (r) *r = R;
+    unsigned w, h, r = wsi_disp_hz;
+    if (e && sscanf(e, "%ux%u@%u", &w, &h, &r) >= 2 && w && h && r) {
+        wsi_disp_w = w; wsi_disp_h = h; wsi_disp_hz = r;
+        src = "VK_DISPLAY_MODE";
+    }
+    if (wsi_dbg_enabled())
+        fprintf(stderr, "vulkan_debug: display %ux%u@%u from %s\n",
+                wsi_disp_w, wsi_disp_h, wsi_disp_hz, src);
+}
+
+static void wsi_disp_mode(uint32_t* w, uint32_t* h, uint32_t* r) {
+    pthread_once(&wsi_disp_once, wsi_disp_probe);
+    if (w) *w = wsi_disp_w;
+    if (h) *h = wsi_disp_h;
+    if (r) *r = wsi_disp_hz;
 }
 
 static VkResult VKAPI_CALL wsi_GetPhysicalDeviceDisplayPropertiesKHR(VkPhysicalDevice pd,
@@ -2621,6 +2660,7 @@ static wsi_drm_ids_fn wsi_drm_ids_sym(void) {
 #include "../Extensions/Scripts/vk_workgroup.h"
 #include "../Extensions/Scripts/vk_attr_divisor.h"
 #include "../Extensions/Scripts/vk_vulkan11_features.h"
+#include "../Extensions/Scripts/vk_image_2d_view_of_3d.h"
 
 static const VkExtensionProperties wsi_adv_inst[] = {
     { "VK_KHR_get_display_properties2", 1 },
@@ -2771,6 +2811,10 @@ static VkResult VKAPI_CALL wsi_EnumerateDeviceExtensionProperties(VkPhysicalDevi
             VkExtensionProperties re = { RB2_EXT, 1 }, rk = { RB2_KHR, 1 };
             adv[na++] = re;
             adv[na++] = rk;
+        }
+        if (wsi_v3d_can(pd)) {
+            VkExtensionProperties v3 = { V3D_EXT, 1 };
+            adv[na++] = v3;
         }
         if (wsi_mv_can(pd) && !wsi_is_adv(rl, nr, MV_EXT)) {
             VkExtensionProperties mv = { MV_EXT, 1 };
@@ -3012,6 +3056,7 @@ static VkResult VKAPI_CALL wsi_GetPhysicalDeviceImageFormatProperties(VkPhysical
     PFN_vkGetPhysicalDeviceImageFormatProperties real = (PFN_vkGetPhysicalDeviceImageFormatProperties)
         g_real_gipa(g_c->inst, "vkGetPhysicalDeviceImageFormatProperties");
     if (!real) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (wsi_v3d_can(pd)) flags = wsi_v3d_flags(type, flags);
     if (vkdtc_available() && vkdtc_is_bc(fmt)) {
         VkFormat st = vkdtc_storage_format(fmt);
         if (st == VK_FORMAT_UNDEFINED || tiling == VK_IMAGE_TILING_LINEAR || type != VK_IMAGE_TYPE_2D) {
@@ -3034,6 +3079,11 @@ static VkResult VKAPI_CALL wsi_GetPhysicalDeviceImageFormatProperties2(VkPhysica
     if (!real) real = (PFN_vkGetPhysicalDeviceImageFormatProperties2)
         g_real_gipa(g_c->inst, "vkGetPhysicalDeviceImageFormatProperties2KHR");
     if (!real) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    VkPhysicalDeviceImageFormatInfo2 v3 = *in;
+    if (wsi_v3d_can(pd)) {
+        v3.flags = wsi_v3d_flags(v3.type, v3.flags);
+        in = &v3;
+    }
     if (vkdtc_available() && vkdtc_is_bc(in->format)) {
         VkFormat st = vkdtc_storage_format(in->format);
         if (st == VK_FORMAT_UNDEFINED || in->tiling == VK_IMAGE_TILING_LINEAR || in->type != VK_IMAGE_TYPE_2D) {
@@ -4826,6 +4876,7 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
     edep(pd, NULL, &nd, dx);
 
     const char* ext[160]; uint32_t ne = 0;
+    wsi_v3d_on = 0;
     for (uint32_t i = 0; i < ci->enabledExtensionCount && ne < 128; i++)
     {
         const char* name = ci->ppEnabledExtensionNames[i];
@@ -4848,6 +4899,10 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
         }
         if ((!strcmp(name, RB2_EXT) || !strcmp(name, RB2_KHR)) && wsi_rb2_can(pd)) {
             if (wsi_rb2_wants_null(ci)) wsi_rb2_on = 1;
+            continue;
+        }
+        if (!strcmp(name, V3D_EXT) && wsi_v3d_can(pd)) {
+            wsi_v3d_on = 1;
             continue;
         }
         if (!strcmp(name, MV_EXT) && wsi_mv_can(pd) && !wsi_is_adv(dx, nd, name)) {
@@ -5278,6 +5333,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceFeatures2(VkPhysicalDevice pd,
     wsi_rb2_features(pd, f->pNext);
     wsi_ln_features(pd, f->pNext);
     wsi_vd_features(pd, f->pNext);
+    wsi_v3d_features(pd, f->pNext);
     if (wsi_a2o_can(pd)) f->features.alphaToOne = VK_TRUE;
     if (wsi_tg_can(pd)) f->features.shaderTessellationAndGeometryPointSize = VK_TRUE;
     if (wsi_fm_can(pd)) f->features.fillModeNonSolid = VK_TRUE;
@@ -6415,7 +6471,7 @@ static PFN_vkVoidFunction VKAPI_CALL wsi_gipa(VkInstance i, const char* n) {
     PFN_vkVoidFunction f = wsi_vd_lookup(VK_NULL_HANDLE, n);
     if (!f) f = wsi_cr_lookup(VK_NULL_HANDLE, n);
     if (!f) f = wsi_m5_lookup(VK_NULL_HANDLE, n);
-    return f ? f : wsi_gipa_base(i, n);
+    return wsi_v3d_wrap(n, f ? f : wsi_gipa_base(i, n));
 }
 
 /* everything below the attribute divisor hooks */
@@ -6427,7 +6483,7 @@ static PFN_vkVoidFunction wsi_below_vd(VkDevice d, const char* n) {
 static PFN_vkVoidFunction VKAPI_CALL wsi_gdpa(VkDevice d, const char* n) {
     if (!n) return NULL;
     PFN_vkVoidFunction f = wsi_vd_lookup(d, n);
-    return f ? f : wsi_below_vd(d, n);
+    return wsi_v3d_wrap(n, f ? f : wsi_below_vd(d, n));
 }
 
 #define WSI_LD(n) do { PFN_vkGetDeviceProcAddr real_gdpa = wsi_real_gdpa_get(); \
